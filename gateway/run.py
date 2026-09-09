@@ -2216,9 +2216,14 @@ class _GatewayModelContext:
 
 
 def _resolve_gateway_model_context(model: Optional[str] = None) -> _GatewayModelContext:
-    """Resolve the configured gateway route and effective context window. Call off-loop (may block)."""
+    """Resolve the configured gateway route and effective context window. 
+    
+    SYS-100: Enforce live model resolution against provider catalog before dispatch.
+    Unknown models are substituted with lane-best choices and logged.
+    """
     from agent.model_metadata import DEFAULT_FALLBACK_CONTEXT, get_model_context_length
-    resolved_model = model or _resolve_gateway_model()
+    from agent.model_resolution_hooks import resolve_model_live
+    
     config_context_length = provider = base_url = api_key = custom_providers = None
     configured_model = configured_provider = configured_base_url = None
 
@@ -2237,11 +2242,24 @@ def _resolve_gateway_model_context(model: Optional[str] = None) -> _GatewayModel
                     config_context_length = int(raw_ctx)
             configured_provider = provider = model_cfg.get("provider") or None
             configured_base_url = base_url = model_cfg.get("base_url") or None
-        try:
-            from hermes_cli.config import get_compatible_custom_providers
-            custom_providers = get_compatible_custom_providers(data)
-        except Exception:
-            custom_providers = data.get("custom_providers")
+
+    # SYS-100: Live resolution - check against catalog, substitute if unknown
+    # Read config first so we have the provider
+    _best_effort(_read_config)
+    
+    # Resolve base model from config
+    resolved_model = model or _resolve_gateway_model()
+    
+    # SYS-100: Enforce fresh model validation (<15min cache)
+    if resolved_model and provider:
+        resolved_model, substitution_reason = resolve_model_live(
+            resolved_model, provider or ""
+        )
+        if substitution_reason:
+            logger.info(
+                "Model substitution: %s -> %s",
+                model or _resolve_gateway_model(), resolved_model
+            )
 
     def _read_runtime() -> None:
         nonlocal provider, base_url, api_key
@@ -2249,6 +2267,11 @@ def _resolve_gateway_model_context(model: Optional[str] = None) -> _GatewayModel
         provider = runtime.get("provider") or provider
         base_url = runtime.get("base_url") or base_url
         api_key = runtime.get("api_key")
+        try:
+            from hermes_cli.config import get_compatible_custom_providers
+            custom_providers = get_compatible_custom_providers(data)
+        except Exception:
+            custom_providers = data.get("custom_providers")
 
     def _pin_still_applies() -> bool:
         # Drop a configured context_length pin when the effective route no longer matches (or on error).
