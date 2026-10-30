@@ -3933,6 +3933,17 @@ def build_worker_context(conn: sqlite3.Connection, task_id: str) -> str:
     _ctx_parent_results(lines, conn, task_id, now)
     _ctx_role_history(lines, conn, task, now)
     _ctx_comments(lines, list_comments(conn, task_id), now)
+    from hermes_cli.kanban_task_continuity import latest_checkpoint, task_input_digest
+    lines.extend(["", f"Task input SHA-256: {task_input_digest(conn, task_id)}"])
+    checkpoint = latest_checkpoint(conn, task_id)
+    if checkpoint:
+        lines.extend([
+            "",
+            "## Latest recovery checkpoint",
+            "```json",
+            json.dumps(checkpoint, ensure_ascii=False, sort_keys=True),
+            "```",
+        ])
     return "\n".join(lines).rstrip() + "\n"
 
 
