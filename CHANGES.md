@@ -1,3 +1,10 @@
+## 2026-10-30 06:22 (UTC) — Keep continuity rendering inside the context module
+
+**Changes:**
+- Moved task context assembly into the existing capped renderer module and restored the thin Kanban DB delegate, preserving main's helpers while keeping its oversized kernel file below its previous line count.
+- The context now renders active run, task input digest, and latest recovery checkpoint together.
+- Key files: hermes_cli/kanban_db.py, hermes_cli/kanban_db_context.py, CHANGES.md.
+
 ## 2026-10-30 06:09 (UTC) — Isolate linked worktree bootstrap recovery probes
 
 **Changes:**
