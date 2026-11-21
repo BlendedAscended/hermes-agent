@@ -64,7 +64,13 @@ def test_tool_hook_in_a_ticked_job_sees_its_execution_and_none_outside(tmp_path)
         env = {k: v for k, v in os.environ.items()
                if not k.startswith(("HERMES_", "_HERMES_"))
                and not k.endswith(("_API_KEY", "_TOKEN"))}
-        env.update(HERMES_HOME=str(home), PYTHONPATH=str(Path(__file__).resolve().parents[2]))
+        # The HERMES_* strip above also drops the suite-wide lazy-install kill switch
+        # (tests/conftest.py). Without it, a self-managed default-install checkout sees a child
+        # whose HERMES_HOME it does not own, syncs a dependency generation for that home and
+        # relaunches into the bare store python, re-running this -c before any dependency is
+        # activated (ModuleNotFoundError: ruamel).
+        env.update(HERMES_HOME=str(home), PYTHONPATH=str(Path(__file__).resolve().parents[2]),
+                   HERMES_DISABLE_LAZY_INSTALLS="1")
         result = subprocess.run([sys.executable, "-c", _TICK], env=env, stdin=subprocess.DEVNULL,
                                 capture_output=True, text=True, timeout=180, check=False)
     assert result.returncode == 0, result.stdout + result.stderr

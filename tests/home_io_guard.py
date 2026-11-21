@@ -48,6 +48,11 @@ _INTERPRETER_PREFIXES = tuple({
 # resolve once at import, as before: they are fixed for the process lifetime.
 _normcase = os.path.normcase
 _INTERPRETER_PREFIX_STRS = tuple(_normcase(os.fspath(p)) for p in _INTERPRETER_PREFIXES)
+# Every bootstrap asks pm.environments._payload_manifest whether the checkout is a sealed payload,
+# which reads <checkout>/../manifest.json (and reads an absent one as "not a payload"). In the default
+# install (INSTALL_DIR=$HERMES_HOME/hermes-agent) that sibling is <home>/manifest.json: the probe
+# reads the installation's identity, not Hermes state. Exempt as a read of exactly that path only.
+_PAYLOAD_MANIFEST_PROBE = _normcase(os.fspath(Path(__file__).resolve().parent.parent.parent / "manifest.json"))
 
 
 def _within(path: str, prefix: str) -> bool:
@@ -93,6 +98,8 @@ class HomeIOGuard:
                     raise AssertionError("TEST BUG: untracked dir_fd in guarded filesystem I/O")
                 candidate = os.path.join(os.fspath(parent), candidate)
             absolute = _normcase(os.path.abspath(candidate))
+            if not destructive and absolute == _PAYLOAD_MANIFEST_PROBE:
+                return
             # /proc/<pid>/fd/N is descriptor inspection (deleted-WAL holder scans stat the magic
             # link to compare inode identity); resolving it names whatever file that fd holds,
             # which is not I/O against the home.

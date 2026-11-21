@@ -216,6 +216,23 @@ def test_checkout_inside_a_guarded_root_is_not_hermes_state():
         guard.check(PROJECT_ROOT.parent / "config.yaml")
 
 
+def test_payload_manifest_probe_beside_a_default_install_checkout_is_not_hermes_state():
+    """Every bootstrap asks ``pm.environments._payload_manifest`` whether the tree is a sealed
+    payload, which reads ``<checkout>/../manifest.json``. In the default install that sibling is
+    ``<home>/manifest.json``: the probe reads the installation's identity (and an absent file reads
+    as "not a payload"), so it is exempt — but only as a read, and only that one path."""
+    from tests.home_io_guard import HomeIOGuard
+
+    guard = HomeIOGuard(lambda: [PROJECT_ROOT.parent])
+    probe = PROJECT_ROOT.parent / "manifest.json"
+    guard.check(probe)
+    guard.check(str(probe), metadata=True)
+    with pytest.raises(AssertionError, match="REAL hermes home"):
+        guard.check(probe, destructive=True)
+    with pytest.raises(AssertionError, match="REAL hermes home"):
+        guard.check(PROJECT_ROOT.parent / "manifest.json.bak")
+
+
 @pytest.mark.parametrize("kind", ["environments", "test-environment"])
 def test_pm_generation_dir_around_the_running_venv_is_the_interpreter(tmp_path, kind):
     """scripts/run_tests.sh runs ``<home>/installs/<key>/<kind>/<gen>/venv`` with HOME pointed at the
