@@ -46,13 +46,19 @@ def build_kanban_policy(connection, params, config):
             if kb._retry_status_for_run(conn, task.id, task.current_run_id) == 'review':
                 # Same rule as the dispatcher's review lane: the reviewer always loads sdlc-review.
                 skills = list(dict.fromkeys([*skills, 'sdlc-review']))
+            parent_routes = []
+            if task.assignee == 'validator':
+                for parent_id in kb.parent_ids(conn, task.id):
+                    parent = kb.get_task(conn, parent_id)
+                    if parent:
+                        parent_routes.append((parent.provider_override or '', parent.model_override or ''))
     except (ValueError, OSError, sqlite3.Error) as exc:
         raise AuthorityRefusal('invalid_kanban_claim') from exc
     cwd = task.workspace_path
     params_policy = {'source': 'cli', 'cwd': cwd}
     from hermes_cli.kanban_route_preflight import resolve_route
     decision = resolve_route(task.assignee, model_override=task.model_override,
-                             provider_override=task.provider_override)
+                             provider_override=task.provider_override, parent_routes=parent_routes)
     if decision.defer:
         raise AuthorityRefusal('kanban_provider_cooldown')
     model_override, provider_override = decision.model, decision.provider

@@ -1,5 +1,10 @@
 import json
 from datetime import datetime, timedelta, timezone, UTC
+from pathlib import Path
+
+from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_db_connect as kbc
+from hermes_cli import kanban_db_dispatch as kbd
 
 from hermes_cli.kanban_route_preflight import resolve_route
 
@@ -45,6 +50,20 @@ def test_validator_excludes_builder_parent_family(tmp_path):
     now = datetime.now(UTC)
     write_inputs(tmp_path, cooldown={"providers": {"anthropic": {"resets_at": (now + timedelta(hours=1)).isoformat()}}})
     decision = resolve_route("validator", home=tmp_path, now=now, parent_routes=[("openai-codex", "gpt-6-luna")])
+    assert (decision.provider, decision.model) == ("openrouter", "deepseek/deepseek-v4.1-flash")
+
+
+def test_validator_excludes_builder_provider_without_model_match(tmp_path):
+    now = datetime.now(UTC)
+    write_inputs(tmp_path, cooldown={"providers": {"anthropic": {"resets_at": (now + timedelta(hours=1)).isoformat()}}})
+    decision = resolve_route("validator", home=tmp_path, now=now, parent_routes=[("openai-codex", "unrelated-model")])
+    assert (decision.provider, decision.model) == ("openrouter", "deepseek/deepseek-v4.1-flash")
+
+
+def test_validator_excludes_builder_model_without_provider_match(tmp_path):
+    now = datetime.now(UTC)
+    write_inputs(tmp_path, cooldown={"providers": {"anthropic": {"resets_at": (now + timedelta(hours=1)).isoformat()}}})
+    decision = resolve_route("validator", home=tmp_path, now=now, parent_routes=[("unrelated-provider", "gpt-6-luna")])
     assert (decision.provider, decision.model) == ("openrouter", "deepseek/deepseek-v4.1-flash")
 
 

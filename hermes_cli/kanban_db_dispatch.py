@@ -135,10 +135,11 @@ class DispatchResult:
     tick. They stay ``ready`` and are re-screened every tick; blocking them with
     a written reason remains council-tick.py's job because that mutates a card."""
     skipped_per_profile_capped: list[tuple[str, str, int]] = field(default_factory=list)
-    skipped_route_cooldown: list[tuple[str, str]] = field(default_factory=list)
     """``(task_id, assignee, current_running_count)`` deferred because the
     assignee is at ``kanban.max_in_progress_per_profile``. Picked up on a later
     tick; separate bucket so dashboards show "profile busy" vs "stuck"."""
+    skipped_route_cooldown: list[tuple[str, str]] = field(default_factory=list)
+    """``(task_id, reason)`` deferred because the pinned route is cooling down."""
     crashed: list[str] = field(default_factory=list)
     """Task ids reclaimed because their worker PID disappeared."""
     auto_blocked: list[str] = field(default_factory=list)
@@ -2107,8 +2108,9 @@ def _dispatch_lane_task(
             parent = _kb.get_task(conn, parent_id)
             if parent:
                 parent_routes.append((parent.provider_override or "", parent.model_override or ""))
-    route = resolve_route(assignee, model_override=row["model_override"] if "model_override" in row.keys() else None,
-                          provider_override=row["provider_override"] if "provider_override" in row.keys() else None,
+    task = _kb.get_task(conn, task_id)
+    route = resolve_route(assignee, model_override=task.model_override if task else None,
+                          provider_override=task.provider_override if task else None,
                           parent_routes=parent_routes)
     if route.defer:
         reason = route.reason

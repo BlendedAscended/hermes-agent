@@ -1,3 +1,9 @@
+## 2026-11-21 — Wire Kanban route pins and validator family exclusions
+
+- Read persisted task pins in dispatcher preflight and pass validator parent route pins into gateway worker policy resolution.
+- Add independent provider/model exclusion regression cases; correct cooldown skip tuple documentation.
+- Add dispatcher-level cooldown deferral/dedup and early-guard ordering tests, plus a gateway validator parent-family exclusion regression test.
+
 ## 2026-11-21 — Preserve Kanban preflight gate ordering
 
 - Run route preflight only after spawnability, profile-cap, and respawn-guard checks; deduplicate repeated cooldown deferrals.
