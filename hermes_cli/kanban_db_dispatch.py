@@ -2057,29 +2057,6 @@ def _dispatch_lane_task(
     skip is recorded on ``result``.
     """
     task_id = row["id"]
-    from hermes_cli.kanban_route_preflight import resolve_route
-    parent_routes = []
-    if assignee == "validator":
-        for parent_id in _kb.parent_ids(conn, task_id):
-            parent = _kb.get_task(conn, parent_id)
-            if parent:
-                parent_routes.append((parent.provider_override or "", parent.model_override or ""))
-    route = resolve_route(assignee, model_override=row["model_override"] if "model_override" in row.keys() else None,
-                          provider_override=row["provider_override"] if "provider_override" in row.keys() else None,
-                          parent_routes=parent_routes)
-    if route.defer:
-        reason = route.reason
-        result.skipped_route_cooldown.append((task_id, reason))
-        if not dry_run:
-            with _kb.write_txn(conn):
-                _kb._append_event(conn, task_id, "route_preflight_deferred", {"reason": reason})
-        return False
-    if not dry_run:
-        with _kb.write_txn(conn):
-            _kb._append_event(conn, task_id, "route_preflight", {
-                "reason": route.reason, "provider": route.provider, "model": route.model,
-                "pinned": route.pinned, "stale_health_ignored": route.stale_health_ignored,
-            })
     # Non-profile assignees (control-plane lanes that pull via ``claim_task``)
     # would fail ``hermes -p <assignee>`` at startup and loop ready→crash→ready
     # forever. Bucketed apart from skipped_unassigned: the operator cannot fix
@@ -2122,6 +2099,35 @@ def _dispatch_lane_task(
             with _kb.write_txn(conn):
                 _kb._append_event(conn, task_id, "respawn_guarded", {"reason": guard_reason})
         return False
+
+    from hermes_cli.kanban_route_preflight import resolve_route
+    parent_routes = []
+    if assignee == "validator":
+        for parent_id in _kb.parent_ids(conn, task_id):
+            parent = _kb.get_task(conn, parent_id)
+            if parent:
+                parent_routes.append((parent.provider_override or "", parent.model_override or ""))
+    route = resolve_route(assignee, model_override=row["model_override"] if "model_override" in row.keys() else None,
+                          provider_override=row["provider_override"] if "provider_override" in row.keys() else None,
+                          parent_routes=parent_routes)
+    if route.defer:
+        reason = route.reason
+        result.skipped_route_cooldown.append((task_id, reason))
+        if not dry_run:
+            with _kb.write_txn(conn):
+                last = conn.execute(
+                    "SELECT kind, payload FROM task_events WHERE task_id = ? "
+                    "ORDER BY created_at DESC, id DESC LIMIT 1", (task_id,)).fetchone()
+                payload = {"reason": reason}
+                if last is None or last["kind"] != "route_preflight_deferred" or last["payload"] != _kb._json_or_null(payload):
+                    _kb._append_event(conn, task_id, "route_preflight_deferred", payload)
+        return False
+    if not dry_run:
+        with _kb.write_txn(conn):
+            _kb._append_event(conn, task_id, "route_preflight", {
+                "reason": route.reason, "provider": route.provider, "model": route.model,
+                "pinned": route.pinned, "stale_health_ignored": route.stale_health_ignored,
+            })
 
     def _count_spawn(name: str) -> None:
         # Later rows in this tick respect the per-profile cap; subsequent

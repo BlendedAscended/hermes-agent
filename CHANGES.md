@@ -1,3 +1,9 @@
+## 2026-11-21 — Preserve Kanban preflight gate ordering
+
+- Run route preflight only after spawnability, profile-cap, and respawn-guard checks; deduplicate repeated cooldown deferrals.
+- Resolve gateway routing policy/state from the shared Hermes home when `HERMES_HOME` is profile-scoped, and support the shared default-profile config.
+- Add regression coverage for profile-scoped and default-profile route resolution.
+
 ## 2026-11-21 — Add Kanban route cooldown preflight
 
 **Changes:**

@@ -14,6 +14,23 @@ def write_inputs(home, *, cooldown=None, lane=None, policy=None, config=None):
     (home / "profiles" / "backend" / "config.yaml").write_text(config or "model:\n  provider: anthropic\n  default: claude-sonnet-5-5\n")
 
 
+def test_profile_scoped_home_uses_shared_policy_state_and_profile_config(tmp_path, monkeypatch):
+    shared = tmp_path / ".hermes"
+    write_inputs(shared)
+    scoped = shared / "profiles" / "backend"
+    monkeypatch.setenv("HERMES_HOME", str(scoped))
+    decision = resolve_route("backend")
+    assert (decision.provider, decision.model) == ("anthropic", "claude-sonnet-5-5")
+
+
+def test_default_profile_prefers_shared_config(tmp_path, monkeypatch):
+    write_inputs(tmp_path)
+    (tmp_path / "config.yaml").write_text("model:\n  provider: openrouter\n  default: deepseek/default\n")
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    decision = resolve_route("default")
+    assert (decision.provider, decision.model) == ("openrouter", "deepseek/default")
+
+
 def test_cooldown_falls_through_policy_and_expired_keeps_primary(tmp_path):
     now = datetime.now(UTC)
     write_inputs(tmp_path, cooldown={"providers": {"anthropic": {"resets_at": (now + timedelta(hours=1)).isoformat()}}})

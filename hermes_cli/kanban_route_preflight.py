@@ -67,8 +67,14 @@ def resolve_route(profile: str, *, home: str | Path | None = None, now: datetime
                   parent_routes: list[tuple[str, str]] | None = None,
                   phi_route: bool = False) -> RouteDecision:
     """Preserve explicit pins; otherwise select first healthy allowed configured rung."""
+    explicit_home = home is not None
     root = Path(home or os.environ.get("HERMES_HOME") or Path.home() / ".hermes").expanduser()
-    policy_path = Path(os.environ.get("HERMES_ROUTING_POLICY", root / "scripts/routing-policy.yaml")).expanduser()
+    # Gateway workers commonly run with HERMES_HOME scoped to one profile.
+    # Routing policy and state remain rooted at the shared ~/.hermes directory.
+    shared_root = root if explicit_home else (
+        root.parent.parent if root.parent.name == "profiles" else root
+    )
+    policy_path = Path(os.environ.get("HERMES_ROUTING_POLICY", shared_root / "scripts/routing-policy.yaml")).expanduser()
     try:
         policy = yaml.safe_load(policy_path.read_text(encoding="utf-8")) or {}
     except (OSError, yaml.YAMLError):
@@ -76,9 +82,9 @@ def resolve_route(profile: str, *, home: str | Path | None = None, now: datetime
     moment = now or datetime.now(UTC)
     if moment.tzinfo is None:
         moment = moment.replace(tzinfo=UTC)
-    cooldowns = _read_json(root / "state/subscription-cooldowns.json").get("providers", {})
+    cooldowns = _read_json(shared_root / "state/subscription-cooldowns.json").get("providers", {})
     cooldowns = cooldowns if isinstance(cooldowns, dict) else {}
-    health_doc = _read_json(root / "state/lane-health.json")
+    health_doc = _read_json(shared_root / "state/lane-health.json")
     health = health_doc.get("lanes", {})
     health = health if isinstance(health, dict) else {}
     ttl = health_doc.get("ttl_seconds", 900)
@@ -111,7 +117,11 @@ def resolve_route(profile: str, *, home: str | Path | None = None, now: datetime
             return RouteDecision(provider, model, True, cooled, "pinned_provider_cooldown" if cooled else "pinned_preserved", stale)
         return RouteDecision(None, model, True, False, "pinned_model_preserved", stale)
 
-    config_path = root / "profiles" / profile / "config.yaml"
+    config_path = shared_root / "profiles" / profile / "config.yaml"
+    if profile == "default":
+        shared_config = shared_root / "config.yaml"
+        profile_config = shared_root / "profiles/default/config.yaml"
+        config_path = shared_config if shared_config.exists() or not profile_config.exists() else profile_config
     try:
         cfg = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
     except (OSError, yaml.YAMLError):
