@@ -50,18 +50,12 @@ def build_kanban_policy(connection, params, config):
         raise AuthorityRefusal('invalid_kanban_claim') from exc
     cwd = task.workspace_path
     params_policy = {'source': 'cli', 'cwd': cwd}
-    model_override, provider_override = task.model_override, task.provider_override
-    if model_override:
-        from hermes_cli.kanban_provider_policy import banned_pin
-
-        banned = banned_pin(model_override, provider_override)
-        if banned:
-            kb._log.warning(
-                "INCIDENT kanban: task %s pins model %r on banned provider %r; "
-                "using the profile default instead",
-                task.id, model_override, banned,
-            )
-            model_override = provider_override = None
+    from hermes_cli.kanban_route_preflight import resolve_route
+    decision = resolve_route(task.assignee, model_override=task.model_override,
+                             provider_override=task.provider_override)
+    if decision.defer:
+        raise AuthorityRefusal('kanban_provider_cooldown')
+    model_override, provider_override = decision.model, decision.provider
     for name, value in (('model', model_override), ('provider', provider_override), ('reasoning', task.reasoning_effort)):
         if value:
             params_policy[name] = value

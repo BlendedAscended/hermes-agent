@@ -1,4 +1,10 @@
-## 2026-11-21 01:10 (UTC) — Reconcile fleet patches with v0.23.3 runtime paths
+## 2026-11-21 — Add Kanban route cooldown preflight
+
+**Changes:**
+- Resolve unpinned Kanban worker routes against cooldown, fresh lane-health, and routing-policy data; preserve pinned routes and defer pinned providers during active cooldown.
+- Record non-secret route preflight decisions and enforce validator builder-family exclusion.
+- Files: hermes_cli/kanban_route_preflight.py, hermes_cli/kanban_db_dispatch.py, gateway/session_kanban.py, tests/hermes_cli/test_kanban_route_preflight.py.
+
 
 **Changes:**
 - Keep v0.23.3 missed-run policy and route policy while applying deferred operating-window recovery and owner-side banned provider fallback; repair worker context delegation and dispatch import.

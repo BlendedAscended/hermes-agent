@@ -135,6 +135,7 @@ class DispatchResult:
     tick. They stay ``ready`` and are re-screened every tick; blocking them with
     a written reason remains council-tick.py's job because that mutates a card."""
     skipped_per_profile_capped: list[tuple[str, str, int]] = field(default_factory=list)
+    skipped_route_cooldown: list[tuple[str, str]] = field(default_factory=list)
     """``(task_id, assignee, current_running_count)`` deferred because the
     assignee is at ``kanban.max_in_progress_per_profile``. Picked up on a later
     tick; separate bucket so dashboards show "profile busy" vs "stuck"."""
@@ -2056,6 +2057,29 @@ def _dispatch_lane_task(
     skip is recorded on ``result``.
     """
     task_id = row["id"]
+    from hermes_cli.kanban_route_preflight import resolve_route
+    parent_routes = []
+    if assignee == "validator":
+        for parent_id in _kb.parent_ids(conn, task_id):
+            parent = _kb.get_task(conn, parent_id)
+            if parent:
+                parent_routes.append((parent.provider_override or "", parent.model_override or ""))
+    route = resolve_route(assignee, model_override=row["model_override"] if "model_override" in row.keys() else None,
+                          provider_override=row["provider_override"] if "provider_override" in row.keys() else None,
+                          parent_routes=parent_routes)
+    if route.defer:
+        reason = route.reason
+        result.skipped_route_cooldown.append((task_id, reason))
+        if not dry_run:
+            with _kb.write_txn(conn):
+                _kb._append_event(conn, task_id, "route_preflight_deferred", {"reason": reason})
+        return False
+    if not dry_run:
+        with _kb.write_txn(conn):
+            _kb._append_event(conn, task_id, "route_preflight", {
+                "reason": route.reason, "provider": route.provider, "model": route.model,
+                "pinned": route.pinned, "stale_health_ignored": route.stale_health_ignored,
+            })
     # Non-profile assignees (control-plane lanes that pull via ``claim_task``)
     # would fail ``hermes -p <assignee>`` at startup and loop ready→crash→ready
     # forever. Bucketed apart from skipped_unassigned: the operator cannot fix
