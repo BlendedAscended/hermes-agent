@@ -1,3 +1,12 @@
+## 2026-11-22 07:16 (UTC) — Normalize tenant in reconcile_receipt so string-null receipts reconcile
+
+**Changes:**
+- `reconcile_receipt` now compares the normalized tenant (via `_norm_tenant`) exactly as `_verify_owner` does, so a receipt stored with the TEXT `'null'` against a `tenant IS NULL` task reconciles instead of returning False. Because `reconcile_pending_outcomes` (the dispatcher hook) calls `reconcile_receipt` directly, the raw comparison previously stranded an accepted receipt in `state='accepted'` and the task in `running` with no recovery path.
+- `accept_outcome` writes the canonical tenant spelling (`_norm_tenant`) to `task_outcome_receipts` and the acceptance checkpoint, so the empty tenant lands as SQL NULL, not the string `"null"`/`"None"` a model may serialize.
+- Added regression tests in `tests/hermes_cli/test_kanban_task_outcomes.py`: a string-null receipt against a NULL-tenant task reconciles (task → `done`, receipt `state='reconciled'`, `reconcile_pending_outcomes` returns its id), the write path stores a NULL column, and a genuinely different tenant still refuses to reconcile (no widening of the check).
+- Files: hermes_cli/kanban_task_continuity.py, tests/hermes_cli/test_kanban_task_outcomes.py.
+- No schema migration, provider call, production mutation, gateway restart, deployment, or push.
+
 ## 2026-11-21 01:10 (UTC) — Reconcile fleet patches with v0.23.3 runtime paths
 
 **Changes:**
