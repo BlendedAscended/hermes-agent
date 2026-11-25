@@ -1579,6 +1579,13 @@ def check_respawn_guard(
     if row is None:
         return None
 
+    # 0. G14 cross retry budget cap: fail closed before claiming or spawning if
+    #    accumulated prior attempt spend + estimated next attempt exceeds the cap.
+    from hermes_cli.kanban_g14_settlement import check_g14_retry_budget
+    budget_guard = check_g14_retry_budget(conn, task_id)
+    if budget_guard is not None:
+        return budget_guard
+
     now = int(time.time())
 
     # 1. Rate-limit cooldown — see docstring for why this precedes blocker_auth.
