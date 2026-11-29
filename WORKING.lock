@@ -1,0 +1,12 @@
+{
+  "agent": "claude-code",
+  "session_id": "5d44350b-58d1-46d6-b913-9316b5e4cb1a",
+  "task": "kanban: re-type a blocked card in place toward a human hold; clearer refusal message",
+  "files": [
+    "hermes_cli/kanban_db.py",
+    "hermes_cli/kanban.py",
+    "tests/hermes_cli/test_kanban_block_retype.py"
+  ],
+  "started": "2026-11-28T10:50:57Z",
+  "expires": "2026-11-28T11:50:57Z"
+}
