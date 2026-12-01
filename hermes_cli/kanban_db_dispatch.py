@@ -624,6 +624,27 @@ def _defer_reclaim_for_live_worker(
         _kb._append_event(conn, task_id, "reclaim_deferred", payload, run_id=run_id)
 
 
+def heartbeat_worker(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    note: Optional[str] = None,
+    checkpoint: Optional[dict] = None,
+    expected_run_id: Optional[int] = None,
+) -> bool:
+    """Compatibility entry point for the heartbeat implementation moved to ``kanban_db_heartbeat``.
+
+    ``kanban_db`` and the CLI still call this public name. The implementation
+    lives in the sibling module to keep heartbeat writes and durable progress
+    checkpoints together. Import lazily to avoid the kanban_db import cycle.
+    """
+    from hermes_cli.kanban_db_heartbeat import heartbeat_worker as _heartbeat_worker
+
+    return _heartbeat_worker(
+        conn, task_id, note=note, checkpoint=checkpoint, expected_run_id=expected_run_id,
+    )
+
+
 def _default_max_runtime_seconds() -> int:
     """Compatibility wrapper for the validated per-attempt timeout policy."""
     return default_max_runtime_seconds()
