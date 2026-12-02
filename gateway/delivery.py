@@ -344,6 +344,11 @@ class DeliveryRouter:
             send_metadata["thread_id"] = thread_id
             if target.platform == Platform.TELEGRAM and looks_like_telegram_private_chat_id(target.chat_id):
                 if not _looks_like_int(thread_id):
+                    if send_metadata.get("strict_exact_thread"):
+                        raise DeliverySendError(
+                            "strict_exact_thread forbids creating or recreating a named Telegram DM topic",
+                            retryable=False,
+                        )
                     # Named topic: create via createForumTopic, use message_thread_id directly.
                     named_topic = thread_id
                     send_metadata["thread_id"] = await _ensure_named_dm_topic(adapter, target.chat_id, thread_id, refresh=False)

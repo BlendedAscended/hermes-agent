@@ -737,13 +737,28 @@ class TeamsAdapter(BasePlatformAdapter):
     ) -> SendResult:
         if not self._app:
             return SendResult(success=False, error="Teams app not initialized")
+        strict_exact_thread = bool(isinstance(metadata, dict) and metadata.get("strict_exact_thread"))
+        meta_thread = str(metadata.get("thread_id")) if isinstance(metadata, dict) and metadata.get("thread_id") else None
+        target_thread = reply_to or meta_thread
+        if strict_exact_thread and target_thread and not (str(target_thread).isdigit() and str(target_thread) != "0"):
+            return SendResult(
+                success=False,
+                error=f"Refusing flat fallback for strict_exact_thread Teams target {chat_id}:{target_thread}",
+                retryable=False,
+            )
         last_message_id = None
         for chunk in self.truncate_message(self.format_message(content)):
             try:
-                if reply_to and reply_to.isdigit() and reply_to != "0":
+                if target_thread and str(target_thread).isdigit() and str(target_thread) != "0":
                     try:
-                        result = await self._app.reply(chat_id, reply_to, chunk)
+                        result = await self._app.reply(chat_id, str(target_thread), chunk)
                     except Exception as reply_err:
+                        if strict_exact_thread:
+                            return SendResult(
+                                success=False,
+                                error=describe_proxy_error(reply_err, env_proxy_for_redaction(*_TEAMS_SDK_URLS)) or str(reply_err),
+                                retryable=False,
+                            )
                         # Group chats 400 on threaded sends; the SDK has no typed HTTP errors → fall back on any.
                         logger.debug("Teams reply() failed, falling back to flat send: %s", reply_err)
                         result = await self._app.send(chat_id, chunk)
@@ -761,13 +776,22 @@ class TeamsAdapter(BasePlatformAdapter):
                 await self._app.send(chat_id, TypingActivityInput())
 
     async def _send_media_attachment(
-        self, chat_id: str, source: str, default_mime: str, caption: Optional[str] = None, media_label: str = "media"
+        self, chat_id: str, source: str, default_mime: str, caption: Optional[str] = None, media_label: str = "media",
+        reply_to: Optional[str] = None, metadata: Optional[dict[str, Any]] = None,
     ) -> SendResult:
         """Send any media file/URL as a Teams attachment (shared by send_image/video/voice/document).
         Remote ``http(s)://`` URLs are attached by reference; local paths (optional ``file://`` prefix)
         are base64-encoded into a data URI. MIME is guessed from the path, else ``default_mime``."""
         if not self._app:
             return SendResult(success=False, error="Teams app not initialized")
+        strict_exact_thread = bool(isinstance(metadata, dict) and metadata.get("strict_exact_thread"))
+        pinned_thread = reply_to or (metadata.get("thread_id") if isinstance(metadata, dict) else None)
+        if strict_exact_thread and pinned_thread:
+            return SendResult(
+                success=False,
+                error=f"Teams media attachments cannot enforce strict_exact_thread {pinned_thread!r}",
+                retryable=False,
+            )
         try:
             import base64
             import mimetypes
@@ -792,24 +816,33 @@ class TeamsAdapter(BasePlatformAdapter):
 
     async def send_image(self, chat_id: str, image_url: str, caption: Optional[str] = None, reply_to: Optional[str] = None,
                          metadata: Optional[dict[str, Any]] = None) -> SendResult:
-        return await self._send_media_attachment(chat_id, image_url, "image/png", caption=caption, media_label="image")
+        return await self._send_media_attachment(
+            chat_id, image_url, "image/png", caption=caption, media_label="image",
+            reply_to=reply_to, metadata=metadata)
 
     async def send_image_file(self, chat_id: str, image_path: str, caption: Optional[str] = None,
                               reply_to: Optional[str] = None, **kwargs) -> SendResult:
-        return await self.send_image(chat_id=chat_id, image_url=image_path, caption=caption, reply_to=reply_to)
+        return await self.send_image(
+            chat_id=chat_id, image_url=image_path, caption=caption, reply_to=reply_to,
+            metadata=kwargs.get("metadata"))
 
     async def send_video(self, chat_id: str, video_path: str, caption: Optional[str] = None, reply_to: Optional[str] = None,
                          metadata: Optional[dict[str, Any]] = None, **kwargs) -> SendResult:
-        return await self._send_media_attachment(chat_id, video_path, "video/mp4", caption=caption, media_label="video")
+        return await self._send_media_attachment(
+            chat_id, video_path, "video/mp4", caption=caption, media_label="video",
+            reply_to=reply_to, metadata=metadata)
 
     async def send_voice(self, chat_id: str, audio_path: str, caption: Optional[str] = None, reply_to: Optional[str] = None,
                          metadata: Optional[dict[str, Any]] = None, **kwargs) -> SendResult:
-        return await self._send_media_attachment(chat_id, audio_path, "audio/mpeg", caption=caption, media_label="voice")
+        return await self._send_media_attachment(
+            chat_id, audio_path, "audio/mpeg", caption=caption, media_label="voice",
+            reply_to=reply_to, metadata=metadata)
 
     async def send_document(self, chat_id: str, file_path: str, caption: Optional[str] = None, file_name: Optional[str] = None,
                             reply_to: Optional[str] = None, metadata: Optional[dict[str, Any]] = None, **kwargs) -> SendResult:
         return await self._send_media_attachment(
-            chat_id, file_path, "application/octet-stream", caption=caption, media_label="document")
+            chat_id, file_path, "application/octet-stream", caption=caption, media_label="document",
+            reply_to=reply_to, metadata=metadata)
 
     async def get_chat_info(self, chat_id: str) -> dict:
         return {"name": chat_id, "type": "unknown", "chat_id": chat_id}

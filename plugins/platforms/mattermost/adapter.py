@@ -193,6 +193,7 @@ class MattermostAdapter(BasePlatformAdapter):
         """Post once, optionally falling back flat for final notify content."""
         data = await self._api_post("posts", payload)
         if (data or "root_id" not in payload or not (isinstance(metadata, dict) and metadata.get("notify"))
+                or metadata.get("strict_exact_thread")
                 or not self._last_post_failure_is_broken_thread_root()):
             return data
         flat_payload = {k: v for k, v in payload.items() if k != "root_id"}
@@ -209,7 +210,7 @@ class MattermostAdapter(BasePlatformAdapter):
         if file_ids is not None:
             base["file_ids"] = file_ids
         payload = _with_mentions_disabled(base)
-        if self._reply_mode == "thread":
+        if self._reply_mode == "thread" or (isinstance(metadata, dict) and metadata.get("strict_exact_thread")):
             # root_id from reply_to, else metadata["thread_id"]/["root_id"], resolved to the true thread root.
             candidate = reply_to or (
                 isinstance(metadata, dict) and (metadata.get("thread_id") or metadata.get("root_id")))

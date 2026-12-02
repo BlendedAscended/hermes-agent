@@ -31,7 +31,9 @@ def topic_gone(chat_id: Any, error: Exception) -> bool:
 
 def dead_topic_may_reroute(chat_id: Any, metadata: Any) -> bool:
     """A dead private topic may be rerouted to the chat root, unless the send targets a named topic
-    (``telegram_dm_topic_created_for_send``): that fails closed for text and media alike so DeliveryRouter recreates it."""
+    (``telegram_dm_topic_created_for_send``) or an exact shared outbound grant (``strict_exact_thread``)."""
+    if (metadata or {}).get("strict_exact_thread"):
+        return False
     return private_chat(chat_id) and not (metadata or {}).get("telegram_dm_topic_created_for_send")
 
 

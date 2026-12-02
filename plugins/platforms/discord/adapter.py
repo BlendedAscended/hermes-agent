@@ -3033,8 +3033,11 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 channel = await self._resolve_channel(chat_id)
                 if not channel:
                     return SendResult(success=False, error=f"Channel {chat_id} not found")
-            # Forum channels reject channel.send() — create a thread post instead.
+            # Forum channels reject channel.send() — create a thread post instead, unless
+            # strict_exact_thread forbids spawning a new destination thread.
             if self._is_forum_parent(channel):
+                if refused := self._refuse_forum_creation_if_strict(chat_id, channel, metadata):
+                    return refused
                 result = await self._send_to_forum(channel, content)
                 return await self._record_response_async(reply_to, result, content, final_delivery, metadata)
             formatted = self.format_message(content)
@@ -5658,6 +5661,18 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             if type_value == 15:
                 return True
         return False
+
+    def _refuse_forum_creation_if_strict(
+        self, chat_id: str, channel: Any, metadata: Optional[dict[str, Any]],
+    ) -> Optional[SendResult]:
+        """Refuse forum thread creation when strict_exact_thread pins the destination."""
+        if metadata and metadata.get("strict_exact_thread") and self._is_forum_parent(channel):
+            return SendResult(
+                success=False,
+                error=f"Refusing to create a new forum post for strict_exact_thread target {chat_id}",
+                retryable=False,
+            )
+        return None
 
     def _get_effective_topic(self, channel: Any, is_thread: bool = False) -> Optional[str]:
         """Return the channel topic, falling back to the parent forum's topic for forum threads."""
