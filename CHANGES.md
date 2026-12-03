@@ -1,3 +1,10 @@
+## 2026-12-03 00:28 (UTC): Record curator write gate verdicts in skill ledger and gate automatic archival (t_a74239e5)
+
+**Changes:**
+- Updated `tools/skill_manager_tool.py`, `tools/skill_manager_batch.py`, `tools/skill_ledger.py`, `hermes_cli/write_approval_commands.py`, `hermes_cli/curator.py`, and `agent/curator.py` for ADR-296 D5 Option B (`skills.write_approval: true`): staged `skill_manage` writes and `apply_automatic_transitions()` stale archival verify pending-record persistence on disk before recording `proposal_staged` verdicts, buffer batch mutations so rolled-back batches never leak `approved` ledger entries, re-check pin/cron/lock protections on delayed `archive_curator` replay, and record verdicts (`proposal_staged`, `rejected`, `approved`, `applied`) across every write path (`rollback_entry` safely refuses verdict-only entries).
+- Added regression tests in `tests/tools/test_write_approval.py` (`158 passed` across `test_write_approval.py`, `test_skill_ledger.py`, `test_background_review_memory_scope.py`, `test_skill_manager*.py`, and `test_curator_rollback_staging.py`; `32 passed, 6 deselected` in `test_curator.py -k "not test_review_fork_"`).
+- No schema migration or client config regression; existing tests with `skills.write_approval` off retain prior behavior.
+
 ## 2026-11-21 01:10 (UTC) — Reconcile fleet patches with v0.23.3 runtime paths
 
 **Changes:**

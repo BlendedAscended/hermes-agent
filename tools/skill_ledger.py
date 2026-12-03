@@ -35,6 +35,7 @@ _ARCHIVE_TS_SUFFIX_RE = re.compile(r"^(.+)-\d{14}$")
 # Rollback of these must restore a COMPLETE package: consolidation may have re-homed
 # support files first, so a disk-only capture would restore a hollow skill.
 _PACKAGE_RESTORE_ACTIONS = frozenset({"delete", "archive", "purge"})
+_VERDICT_ACTIONS = frozenset({"proposal", "rejected"})
 _VALID_ACTORS = {"curator", "agent", "user"}
 _DEFAULT_LEDGER_MAX_BYTES = 5 * 1024 * 1024  # skills.ledger_max_bytes default (5 MB)
 _BLOB_GC_GRACE_SECS = 3600  # blobs younger than this may belong to an in-flight capture: never GC them
@@ -54,6 +55,8 @@ _SNAPSHOT_EXCLUDE_DIRS = TRANSIENT_DIRS
 # Explicit actor override: the CLI sets "user", the curator walk sets "curator".
 _actor_override: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
     "skill_ledger_actor", default=None)
+_verdict_override: contextvars.ContextVar[Optional[dict[str, Any]]] = contextvars.ContextVar(
+    "skill_ledger_verdict", default=None)
 
 
 def set_ledger_actor(actor: Optional[str]) -> contextvars.Token:
@@ -63,6 +66,15 @@ def set_ledger_actor(actor: Optional[str]) -> contextvars.Token:
 
 def reset_ledger_actor(token: contextvars.Token) -> None:
     _actor_override.reset(token)
+
+
+def set_verdict_evidence(evidence: Optional[dict[str, Any]]) -> contextvars.Token:
+    """Bind gate verdict evidence (e.g. approved + pending_id) for this context."""
+    return _verdict_override.set(dict(evidence) if evidence is not None else None)
+
+
+def reset_verdict_evidence(token: contextvars.Token) -> None:
+    _verdict_override.reset(token)
 
 
 def derive_actor() -> str:
@@ -498,6 +510,13 @@ def _gc_blobs_locked() -> tuple[int, int]:
     return deleted, freed
 
 
+def merge_mutation_evidence(evidence: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    """Merge active gate verdict context onto caller evidence with default 'applied' verdict."""
+    merged = {**(_verdict_override.get() or {}), **(evidence or {})}
+    merged.setdefault("verdict", "applied")
+    return merged
+
+
 def record_mutation(
     action: str, skill: str, before_root: Optional[Path] = None,
     before: Optional[list[dict[str, str]]] = None, after_root: Optional[Path] = None,
@@ -514,7 +533,7 @@ def record_mutation(
         elif _complete:
             before = fill_snapshot_from_curator_backup(before_root, before, skill=skill)
         return append_entry(action, skill, before=before, after=snapshot_paths(after_root),
-                            actor=actor, evidence=evidence)
+                            actor=actor, evidence=merge_mutation_evidence(evidence))
     except Exception as e:
         logger.warning("skill_ledger: record_mutation failed (%s) — mutation unaffected", e)
         return None
@@ -576,6 +595,8 @@ def rollback_entry(entry_id: str) -> tuple[bool, str]:
     entry = get_entry(entry_id)
     if entry is None:
         return False, f"no ledger entry with id '{entry_id}'"
+    if entry.get("action") in _VERDICT_ACTIONS:
+        return False, f"ledger entry '{entry_id}' records a gate verdict ({entry['action']}), not an applied file mutation"
     if path_err := _validate_entry_paths(entry):
         return False, f"refusing rollback: {path_err}"
     before = list(entry.get("before") or [])

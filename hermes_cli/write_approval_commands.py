@@ -136,10 +136,42 @@ def _apply_one(subsystem: str, rec, memory_store):
             result = apply_memory_pending(payload, memory_store)
         else:
             from tools.skill_manager_tool import apply_skill_pending
-            result = json.loads(apply_skill_pending(payload, origin=rec.get("origin", "foreground")))
+            result = json.loads(apply_skill_pending(
+                payload, origin=rec.get("origin", "foreground"), pending_id=rec.get("id")))
         return bool(result.get("success")), result.get("error", ""), result
     except Exception as e:
         return False, str(e), {}
+
+
+def _record_skill_rejection_verdict(rec: dict) -> None:
+    try:
+        from tools import skill_ledger
+        payload = rec.get("payload") or {}
+        if payload.get("action") == "batch":
+            names = [
+                str(op.get("name")).strip()
+                for op in (payload.get("operations") or [])
+                if isinstance(op, dict) and str(op.get("name") or "").strip()
+            ]
+            skill_label = ", ".join(dict.fromkeys(names)) or "(batch)"
+        else:
+            skill_label = str(payload.get("name") or "(unknown)")
+        skill_ledger.append_entry(
+            "rejected",
+            skill_label,
+            before=[],
+            after=[],
+            actor="user",
+            evidence={
+                "verdict": "rejected",
+                "pending_id": str(rec.get("id") or ""),
+                "proposed_action": str(payload.get("action") or ""),
+                "origin": str(rec.get("origin") or "foreground"),
+                "summary": str(rec.get("summary") or "")[:160],
+            },
+        )
+    except Exception:
+        pass
 
 
 def _reject(subsystem: str, rest: list[str]) -> str:
@@ -147,9 +179,18 @@ def _reject(subsystem: str, rest: list[str]) -> str:
         return _usage(subsystem)
     target = rest[0]
     if target.lower() == "all":
-        n = sum(1 for rec in wa.list_pending(subsystem) if wa.discard_pending(subsystem, rec["id"]))
+        records = wa.list_pending(subsystem)
+        n = 0
+        for rec in records:
+            if wa.discard_pending(subsystem, rec["id"]):
+                n += 1
+                if subsystem == wa.SKILLS:
+                    _record_skill_rejection_verdict(rec)
         return f"Rejected {n} pending {subsystem} write(s)."
+    rec = wa.get_pending(subsystem, target) if subsystem == wa.SKILLS else None
     if wa.discard_pending(subsystem, target):
+        if subsystem == wa.SKILLS and rec is not None:
+            _record_skill_rejection_verdict(rec)
         return f"Rejected pending {subsystem} write '{target}'."
     return f"No pending {subsystem} write with id '{target}'."
 

@@ -430,3 +430,307 @@ def test_staged_hint_keeps_command_for_chat_gateway_platform(hermes_home, monkey
     monkeypatch.setenv("HERMES_SESSION_PLATFORM", "telegram")
     r = _stage_one_memory_write()
     assert "/memory pending" in r["message"], r["message"]
+
+
+# ---------------------------------------------------------------------------
+# Skills gate + curator ledger verdicts (ADR-296 D5)
+# ---------------------------------------------------------------------------
+
+def _isolate_skills_env(hermes_home, monkeypatch):
+    from pathlib import Path
+    from agent import skill_utils
+    from tools import skill_ledger, skill_usage
+
+    home = Path(hermes_home)
+    skills_dir = home / "skills"
+    skills_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(skill_ledger, "get_hermes_home", lambda: home)
+    monkeypatch.setattr(skill_usage, "get_hermes_home", lambda: home)
+    monkeypatch.setattr("tools.skills_tool.SKILLS_DIR", skills_dir)
+    monkeypatch.setattr(skill_utils, "get_all_skills_dirs", lambda: [skills_dir])
+    return home, skills_dir
+
+
+def test_skill_write_gate_records_staged_rejected_and_approved_verdicts(hermes_home, monkeypatch):
+    from hermes_cli.write_approval_commands import handle_pending_subcommand
+    from tools import skill_ledger
+    from tools.skill_manager_guards import mark_background_review_skill_read
+    from tools.skill_manager_tool import skill_manage
+    from tools.skill_provenance import (
+        BACKGROUND_REVIEW,
+        reset_current_write_origin,
+        set_current_write_origin,
+    )
+
+    _, skills_dir = _isolate_skills_env(hermes_home, monkeypatch)
+
+    # Seed one skill with write_approval off
+    _set_approval("skills", False)
+    skill_md_text = "---\nname: target-skill\ndescription: Use when testing curator gate. Safe.\n---\n\nOriginal body.\n"
+    token = set_current_write_origin(BACKGROUND_REVIEW)
+    try:
+        created = json.loads(skill_manage(action="create", name="target-skill", content=skill_md_text))
+        assert created["success"] is True
+    finally:
+        reset_current_write_origin(token)
+
+    _set_approval("skills", True)
+    skill_md = skills_dir / "target-skill" / "SKILL.md"
+
+    # Unapproved curator patch stays a proposal on disk and records proposal_staged
+    token = set_current_write_origin(BACKGROUND_REVIEW)
+    try:
+        mark_background_review_skill_read(skill_md)
+        staged1 = json.loads(skill_manage(
+            action="patch",
+            name="target-skill",
+            old_string="Original body.",
+            new_string="Rejected body.",
+        ))
+    finally:
+        reset_current_write_origin(token)
+
+    assert staged1["staged"] is True
+    assert staged1["proposal_staged"] is True
+    assert "Original body." in skill_md.read_text(encoding="utf-8")
+
+    # Rejecting records rejected verdict without touching disk
+    reject_out = handle_pending_subcommand("skills", ["reject", staged1["pending_id"]])
+    assert "Rejected" in reject_out
+    assert "Original body." in skill_md.read_text(encoding="utf-8")
+
+    # Stage a second proposal and approve it -> applies mutation + records approved verdict
+    token = set_current_write_origin(BACKGROUND_REVIEW)
+    try:
+        mark_background_review_skill_read(skill_md)
+        staged2 = json.loads(skill_manage(
+            action="patch",
+            name="target-skill",
+            old_string="Original body.",
+            new_string="Approved body.",
+        ))
+    finally:
+        reset_current_write_origin(token)
+
+    approve_out = handle_pending_subcommand("skills", ["approve", staged2["pending_id"]])
+    assert "Approved 1 skills write(s)." in approve_out
+    assert "Approved body." in skill_md.read_text(encoding="utf-8")
+
+    rows = skill_ledger.list_entries("target-skill")
+    verdicts = [(r["action"], r["evidence"].get("verdict"), r["evidence"].get("pending_id")) for r in rows]
+    assert ("patch", "approved", staged2["pending_id"]) in verdicts
+    assert ("rejected", "rejected", staged1["pending_id"]) in verdicts
+    assert ("proposal", "proposal_staged", staged1["pending_id"]) in verdicts
+    assert ("proposal", "proposal_staged", staged2["pending_id"]) in verdicts
+
+    # Verdict-only entries cannot be passed to rollback_entry
+    prop_row = next(r for r in rows if r["action"] == "proposal" and r["evidence"].get("pending_id") == staged1["pending_id"])
+    ok_rb, msg_rb = skill_ledger.rollback_entry(prop_row["id"])
+    assert ok_rb is False and "gate verdict" in msg_rb
+
+
+def test_curator_automatic_archive_stages_proposal_when_write_approval_enabled(hermes_home, monkeypatch):
+    from datetime import datetime, timedelta, UTC
+    from agent import curator
+    from hermes_cli.write_approval_commands import handle_pending_subcommand
+    from tools import skill_ledger, skill_usage
+    from tools import write_approval as wa
+
+    _, skills_dir = _isolate_skills_env(hermes_home, monkeypatch)
+    _set_approval("skills", True)
+
+    old_skill = skills_dir / "stale-curator-skill"
+    old_skill.mkdir(parents=True)
+    (old_skill / "SKILL.md").write_text("---\nname: stale-curator-skill\ndescription: x\n---\n", encoding="utf-8")
+    old_ts = (datetime.now(UTC) - timedelta(days=90)).isoformat()
+    usage_data = skill_usage.load_usage()
+    rec = skill_usage._empty_record()
+    rec["created_by"] = "agent"
+    rec["created_at"] = old_ts
+    rec["last_used_at"] = old_ts
+    rec["last_activity_at"] = old_ts
+    rec["use_count"] = 1
+    usage_data["stale-curator-skill"] = rec
+    skill_usage.save_usage(usage_data)
+
+    monkeypatch.setattr(curator, "_cron_referenced_skills", set)
+    counts1 = curator.apply_automatic_transitions()
+    assert counts1["archived"] == 0
+    assert old_skill.exists()  # stayed a proposal on disk
+
+    # Repeated tick deduplicates pending archive proposal
+    counts2 = curator.apply_automatic_transitions()
+    assert counts2["archived"] == 0
+    pending = [r for r in wa.list_pending(wa.SKILLS) if (r.get("payload") or {}).get("name") == "stale-curator-skill"]
+    assert len(pending) == 1
+    pending_id = pending[0]["id"]
+
+    # Approve via /skills approve -> archives as curator and records approved verdict
+    out = handle_pending_subcommand("skills", ["approve", pending_id])
+    assert "Approved 1 skills write(s)." in out
+    assert not old_skill.exists()
+    assert (skills_dir / ".archive" / "stale-curator-skill").is_dir()
+
+    rows = skill_ledger.list_entries("stale-curator-skill")
+    assert any(r["action"] == "proposal" and r["actor"] == "curator" and r["evidence"].get("verdict") == "proposal_staged" and r["evidence"].get("pending_id") == pending_id for r in rows)
+    assert any(r["action"] == "archive" and r["actor"] == "curator" and r["evidence"].get("verdict") == "approved" and r["evidence"].get("pending_id") == pending_id for r in rows)
+
+
+def test_batch_skill_write_gate_stages_and_records_verdicts(hermes_home, monkeypatch):
+    from hermes_cli.write_approval_commands import handle_pending_subcommand
+    from tools import skill_ledger
+    from tools.skill_manager_tool import skill_manage
+
+    _isolate_skills_env(hermes_home, monkeypatch)
+    _set_approval("skills", True)
+
+    res = json.loads(skill_manage(
+        action="batch",
+        name="batched-skill",
+        operations=[
+            {"action": "create", "name": "batched-skill", "content": "---\nname: batched-skill\ndescription: Use when batching. Test.\n---\n\nBody.\n"},
+            {"action": "write_file", "name": "batched-skill", "file_path": "references/note.md", "file_content": "ref"},
+        ],
+    ))
+    assert res["staged"] is True
+    pending_id = res["pending_id"]
+    out = handle_pending_subcommand("skills", ["reject", pending_id])
+    assert "Rejected" in out
+
+    rows = skill_ledger.list_entries("batched-skill")
+    assert any(r["action"] == "proposal" and r["evidence"].get("verdict") == "proposal_staged" and r["evidence"].get("pending_id") == pending_id for r in rows)
+    assert any(r["action"] == "rejected" and r["evidence"].get("verdict") == "rejected" and r["evidence"].get("pending_id") == pending_id for r in rows)
+
+
+def test_staging_persistence_failure_does_not_claim_success_or_record_verdict(hermes_home, monkeypatch):
+    from agent import curator
+    from tools import skill_ledger, skill_usage
+    from tools.skill_manager_tool import skill_manage
+    from tools import write_approval as wa
+
+    _, skills_dir = _isolate_skills_env(hermes_home, monkeypatch)
+    _set_approval("skills", True)
+
+    stale = skills_dir / "stale-unpersisted"
+    stale.mkdir(parents=True)
+    (stale / "SKILL.md").write_text("---\nname: stale-unpersisted\ndescription: x\n---\n", encoding="utf-8")
+
+    monkeypatch.setattr(wa, "atomic_json_write", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("disk full")))
+    res = json.loads(skill_manage(
+        action="create",
+        name="unpersisted-skill",
+        content="---\nname: unpersisted-skill\ndescription: Use when testing fail.\n---\nBody.\n",
+    ))
+    assert res["success"] is False
+    assert skill_ledger.list_entries("unpersisted-skill") == []
+
+    # Curator archival staging persistence failure also leaves ledger clean and never archives
+    assert curator._archive_as_curator(skill_usage, "stale-unpersisted") is False
+    assert stale.exists()
+    assert skill_ledger.list_entries("stale-unpersisted") == []
+
+
+def test_batch_approval_rollback_leaves_no_misleading_approved_rows(hermes_home, monkeypatch):
+    from hermes_cli.write_approval_commands import handle_pending_subcommand
+    from tools import skill_ledger, skill_manager_tool
+    from tools.skill_manager_tool import skill_manage
+    from tools import write_approval as wa
+
+    _, skills_dir = _isolate_skills_env(hermes_home, monkeypatch)
+    _set_approval("skills", True)
+
+    # Op 0 creates 'good-batch-skill'; Op 1 tries to patch nonexistent 'missing-skill' -> fails & rolls back
+    res = json.loads(skill_manage(
+        action="batch",
+        name="good-batch-skill",
+        operations=[
+            {"action": "create", "name": "good-batch-skill", "content": "---\nname: good-batch-skill\ndescription: Use when batching. Good.\n---\nBody.\n"},
+            {"action": "patch", "name": "missing-skill", "old_string": "a", "new_string": "b"},
+        ],
+    ))
+    assert res["staged"] is True
+    pending_id = res["pending_id"]
+
+    out_fail = handle_pending_subcommand("skills", ["approve", pending_id])
+    assert "Approved 0 skills write(s)." in out_fail and "Failed:" in out_fail
+    assert not (skills_dir / "good-batch-skill").exists()
+    assert wa.get_pending(wa.SKILLS, pending_id) is not None
+    # Only the initial proposal row exists; NO phantom 'approved' mutation leaked on rollback
+    good_rows = skill_ledger.list_entries("good-batch-skill")
+    assert all(r["action"] == "proposal" for r in good_rows)
+    assert skill_manager_tool._skill_gate_bypass.get() is False
+    assert skill_ledger._verdict_override.get() is None
+
+    # Clean succeeding batch records 'approved' verdict + pending_id after full commit
+    res_ok = json.loads(skill_manage(
+        action="batch",
+        name="clean-batch-skill",
+        operations=[
+            {"action": "create", "name": "clean-batch-skill", "content": "---\nname: clean-batch-skill\ndescription: Use when batching. Clean.\n---\nBody.\n"},
+            {"action": "write_file", "name": "clean-batch-skill", "file_path": "references/a.md", "file_content": "alpha"},
+        ],
+    ))
+    ok_id = res_ok["pending_id"]
+    out_ok = handle_pending_subcommand("skills", ["approve", ok_id])
+    assert "Approved 1 skills write(s)." in out_ok
+    clean_rows = skill_ledger.list_entries("clean-batch-skill")
+    create_row = next(r for r in clean_rows if r["action"] == "create")
+    wf_row = next(r for r in clean_rows if r["action"] == "write_file")
+    assert create_row["evidence"].get("verdict") == "approved" and create_row["evidence"].get("pending_id") == ok_id
+    assert wf_row["evidence"].get("verdict") == "approved" and wf_row["evidence"].get("pending_id") == ok_id
+    # Snapshot fidelity: each op records its own exact post-op state, not later batch ops' files
+    assert [f["path"].endswith("SKILL.md") for f in create_row["after"]] == [True]
+    assert [f["path"].endswith("references/a.md") for f in wf_row["after"]] == [True]
+    assert skill_ledger._verdict_override.get() is None
+
+
+def test_delayed_curator_archive_refuses_newly_protected_skill(hermes_home, monkeypatch):
+    from datetime import datetime, timedelta, UTC
+    from agent import curator
+    from hermes_cli.write_approval_commands import handle_pending_subcommand
+    from tools import skill_usage
+    from tools import write_approval as wa
+
+    _, skills_dir = _isolate_skills_env(hermes_home, monkeypatch)
+    _set_approval("skills", True)
+
+    old_skill = skills_dir / "later-pinned-skill"
+    old_skill.mkdir(parents=True)
+    (old_skill / "SKILL.md").write_text("---\nname: later-pinned-skill\ndescription: x\n---\n", encoding="utf-8")
+    old_ts = (datetime.now(UTC) - timedelta(days=90)).isoformat()
+    usage_data = skill_usage.load_usage()
+    rec = skill_usage._empty_record()
+    rec.update(created_by="agent", created_at=old_ts, last_used_at=old_ts, last_activity_at=old_ts, use_count=1)
+    usage_data["later-pinned-skill"] = rec
+    skill_usage.save_usage(usage_data)
+
+    monkeypatch.setattr(curator, "_cron_referenced_skills", set)
+    curator.apply_automatic_transitions()
+    pid = next(r["id"] for r in wa.list_pending(wa.SKILLS) if (r.get("payload") or {}).get("name") == "later-pinned-skill")
+
+    # Skill becomes pinned BEFORE human approves -> approval replay must refuse
+    skill_usage.set_pinned("later-pinned-skill", True)
+    out = handle_pending_subcommand("skills", ["approve", pid])
+    assert "Approved 0 skills write(s)." in out and "pinned" in out
+    assert old_skill.exists()
+
+
+def test_unapproved_direct_write_records_applied_verdict_and_resets_contextvars(hermes_home, monkeypatch):
+    from tools import skill_ledger, skill_manager_tool
+    from tools.skill_manager_tool import skill_manage
+
+    _isolate_skills_env(hermes_home, monkeypatch)
+    _set_approval("skills", False)
+
+    res = json.loads(skill_manage(
+        action="create",
+        name="direct-skill",
+        content="---\nname: direct-skill\ndescription: Use directly. Test.\n---\nBody.\n",
+    ))
+    assert res["success"] is True
+    rows = skill_ledger.list_entries("direct-skill")
+    assert len(rows) == 1
+    assert rows[0]["evidence"]["verdict"] == "applied"
+    assert "pending_id" not in rows[0]["evidence"]
+    assert skill_ledger._verdict_override.get() is None
+    assert skill_manager_tool._skill_gate_bypass.get() is False

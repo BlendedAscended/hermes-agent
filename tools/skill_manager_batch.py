@@ -264,7 +264,9 @@ def _skill_manage_batch(operations, default_name: str | None = None, task_id: st
         # Single-op path with the gate bypassed (the batch already cleared/staged it).
         results = []
         rollback_failed = False
+        deferred_ledger: list = []
         token = _smt._skill_gate_bypass.set(True)
+        deferred_token = _smt._batch_deferred_ledger.set(deferred_ledger)
         try:
             for i, op in enumerate(operations):
                 raw = _smt._skill_manage_from({**op, "name": names[i], "operations": None},
@@ -292,7 +294,9 @@ def _skill_manage_batch(operations, default_name: str | None = None, task_id: st
                 # compact success row otherwise hides them and the model never sees a finding.
                 entry.update({k: parsed[k] for k in _ADVISORY_KEYS if parsed.get(k) is not None})
                 results.append(entry)
+            _smt._flush_deferred_batch_effects(deferred_ledger)
         finally:
+            _smt._batch_deferred_ledger.reset(deferred_token)
             _smt._skill_gate_bypass.reset(token)
             if rollback_failed:
                 # Keep the snapshots so the operator can still recover by hand.

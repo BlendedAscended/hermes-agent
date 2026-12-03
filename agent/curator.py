@@ -192,8 +192,80 @@ def _cron_referenced_skills() -> set[str]:
         return set()
 
 
+def is_skill_protected(
+    name: str,
+    usage_rec: Optional[dict[str, Any]] = None,
+    *,
+    cron_protected: Optional[set[str]] = None,
+    locked_names: Optional[set[str]] = None,
+) -> Optional[str]:
+    """Return a protection reason ('pinned', 'cron-referenced', or 'skill-locked') if *name* must not be archived."""
+    from tools import skill_usage as _u
+    from tools.skill_lock import is_locked_skill
+
+    rec = usage_rec if usage_rec is not None else (_u.get_record(name) or {})
+    if rec.get("pinned"):
+        return "pinned"
+    protected = _cron_referenced_skills() if cron_protected is None else cron_protected
+    if name in protected:
+        return "cron-referenced"
+    locks = _u.locked_skill_names() if locked_names is None else locked_names
+    if locks and is_locked_skill(name, locks):
+        return "skill-locked"
+    return None
+
+
 def _archive_as_curator(_u, name: str) -> bool:
-    """Archive via skill_usage with the ledger actor tagged 'curator', so the ledger entry reads as an autonomous transition, not a foreground call."""
+    """Archive via skill_usage with the ledger actor tagged 'curator', so the ledger entry reads as an autonomous transition, not a foreground call.
+    When ``skills.write_approval`` is enabled, stage an ``archive_curator`` proposal and record a ``proposal_staged`` verdict instead of mutating disk."""
+    try:
+        from tools import write_approval as wa
+        gate_on = wa.write_approval_enabled(wa.SKILLS)
+    except Exception:
+        gate_on = False
+    if gate_on:
+        try:
+            skill_dir = _u._find_skill_dir(name)
+            if (
+                skill_dir is None
+                or not _u.is_curation_eligible(name, skill_dir)
+                or _u.is_external_skill_path(skill_dir)
+            ):
+                return False
+            with _u.skill_file_lock(get_hermes_home() / "skills" / ".locks" / "curator-archive-stage.lock"):
+                already_pending = any(
+                    (r.get("payload") or {}).get("action") == "archive_curator"
+                    and (r.get("payload") or {}).get("name") == name
+                    for r in wa.list_pending(wa.SKILLS)
+                )
+                if not already_pending:
+                    rec = wa.stage_write(
+                        wa.SKILLS,
+                        {"action": "archive_curator", "name": name},
+                        summary=f"curator archive stale '{name}'",
+                        origin="background_review",
+                    )
+                    pid = rec.get("id") if isinstance(rec, dict) else None
+                    if pid and wa.get_pending(wa.SKILLS, pid) is not None:
+                        with contextlib.suppress(Exception):
+                            from tools import skill_ledger
+                            skill_ledger.append_entry(
+                                "proposal",
+                                name,
+                                before=[],
+                                after=[],
+                                actor="curator",
+                                evidence={
+                                    "verdict": "proposal_staged",
+                                    "pending_id": pid,
+                                    "proposed_action": "archive",
+                                    "origin": "background_review",
+                                    "summary": rec.get("summary", ""),
+                                },
+                            )
+        except Exception as e:
+            logger.debug("Failed to stage curator archive proposal for %s: %s", name, e, exc_info=True)
+        return False
     try:
         from tools.skill_ledger import reset_ledger_actor, set_ledger_actor
         tok = set_ledger_actor("curator")
@@ -225,12 +297,11 @@ def apply_automatic_transitions(now: Optional[datetime] = None) -> dict[str, int
         _u.set_state(name, state)
         counts[key] += 1
 
-    from tools.skill_lock import is_locked_skill
     locked_names = _u.locked_skill_names()  # keyed by directory; rows carry the frontmatter name
     for row in _u.curated_report():
         counts["checked"] += 1
         name = row["name"]
-        if row.get("pinned") or name in protected or (locked_names and is_locked_skill(name, locked_names)):
+        if is_skill_protected(name, row, cron_protected=protected, locked_names=locked_names):
             continue
         # First sight with no persisted record: anchor its clock to now and defer.
         if not row.get("_persisted", True):

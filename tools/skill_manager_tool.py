@@ -672,6 +672,17 @@ _skill_gate_bypass: _ctxvars.ContextVar[bool] = _ctxvars.ContextVar(
     "skill_gate_bypass", default=False)
 
 
+def _staging_skill_label(payload: dict[str, Any]) -> str:
+    if payload.get("action") == "batch":
+        names = [
+            str(op.get("name")).strip()
+            for op in (payload.get("operations") or [])
+            if isinstance(op, dict) and str(op.get("name") or "").strip()
+        ]
+        return ", ".join(dict.fromkeys(names)) or "(batch)"
+    return str(payload.get("name") or "(unknown)")
+
+
 def _run_write_gate(build_staging):
     """Shared write gate: None to proceed, else a JSON tool result (blocked/staged).
     ``build_staging(wa) -> (payload, gist)`` runs only when staging. Fails open if
@@ -686,9 +697,37 @@ def _run_write_gate(build_staging):
     if decision.blocked:
         return tool_error(decision.message, success=False)
     payload, gist = build_staging(wa)
-    record = wa.stage_write(wa.SKILLS, payload, summary=gist, origin=wa.current_origin())
-    return json.dumps({"success": True, "staged": True, "pending_id": record["id"],
-                       "gist": gist, "message": decision.message}, ensure_ascii=False)
+    origin = wa.current_origin()
+    record = wa.stage_write(wa.SKILLS, payload, summary=gist, origin=origin)
+    pid = record.get("id") if isinstance(record, dict) else None
+    if not pid or wa.get_pending(wa.SKILLS, pid) is None:
+        return tool_error(
+            f"Failed to persist pending skill proposal for '{_staging_skill_label(payload)}'.",
+            success=False,
+        )
+    with suppress(Exception):
+        from tools import skill_ledger as _ledger
+        _ledger.append_entry(
+            "proposal",
+            _staging_skill_label(payload),
+            before=[],
+            after=[],
+            evidence={
+                "verdict": "proposal_staged",
+                "pending_id": pid,
+                "proposed_action": str(payload.get("action") or ""),
+                "origin": origin,
+                "summary": gist[:160],
+            },
+        )
+    return json.dumps({
+        "success": True,
+        "staged": True,
+        "proposal_staged": origin == "background_review",
+        "pending_id": pid,
+        "gist": gist,
+        "message": decision.message,
+    }, ensure_ascii=False)
 
 
 def _apply_skill_write_gate(action, name, **payload_kwargs):
@@ -716,16 +755,57 @@ def _skill_manage_from(payload: dict[str, Any], **extra) -> str:
         **{k: payload.get(k) for k in _FLAT_OP_KEYS}, **extra)
 
 
-def apply_skill_pending(payload: dict[str, Any], origin: str = "foreground") -> str:
+def apply_skill_pending(
+    payload: dict[str, Any],
+    origin: str = "foreground",
+    pending_id: str | None = None,
+) -> str:
     """Replay a staged skill write, bypassing the gate (the /skills approve handler). A write the
     background-review fork staged keeps its mandatory scan; only the scan, not the fork's other
     guards, follows it, since the approving user has not skill_view'd the target."""
     from tools.skill_provenance import BACKGROUND_REVIEW
     token = _skill_gate_bypass.set(True)
     bg_token = _replaying_background_write.set(origin == BACKGROUND_REVIEW)
+    verdict_token = None
+    verdict_ev = {"verdict": "approved", "approval_origin": origin}
+    if pending_id:
+        verdict_ev["pending_id"] = pending_id
+    with suppress(Exception):
+        from tools import skill_ledger as _ledger
+        verdict_token = _ledger.set_verdict_evidence(verdict_ev)
     try:
+        if payload.get("action") == "archive_curator":
+            from agent.curator import is_skill_protected
+            from tools import skill_usage
+
+            skill_name = str(payload.get("name") or "")
+            if prot_reason := is_skill_protected(skill_name):
+                return json.dumps({
+                    "success": False,
+                    "action": "archive_curator",
+                    "name": skill_name,
+                    "error": f"refusing delayed archive: skill '{skill_name}' is now {prot_reason}",
+                }, ensure_ascii=False)
+            actor_token = None
+            with suppress(Exception):
+                from tools import skill_ledger as _ledger
+                actor_token = _ledger.set_ledger_actor("curator")
+            try:
+                ok, msg = skill_usage.archive_skill(skill_name)
+            finally:
+                if actor_token is not None:
+                    with suppress(Exception):
+                        from tools import skill_ledger as _ledger
+                        _ledger.reset_ledger_actor(actor_token)
+            out = {"success": ok, "action": "archive_curator", "name": skill_name}
+            out["message" if ok else "error"] = msg
+            return json.dumps(out, ensure_ascii=False)
         return _skill_manage_from(payload)
     finally:
+        if verdict_token is not None:
+            with suppress(Exception):
+                from tools import skill_ledger as _ledger
+                _ledger.reset_verdict_evidence(verdict_token)
         _replaying_background_write.reset(bg_token)
         _skill_gate_bypass.reset(token)
 
@@ -751,33 +831,46 @@ _ACTION_HANDLERS = {
     "remove_file": lambda a: _remove_file(a["name"], a["file_path"])}
 
 
-def _record_success(action, name, result, *, file_path, absorbed_into, task_id,
-                    session_id, ledger_before) -> None:
-    """Best-effort post-mutation side effects (never break the tool): ledger, prompt-cache
-    clear, curator telemetry (which fires ``on_skill_lifecycle`` for plugins)."""
+# Set while executing a batch so ledger/cache/telemetry side effects only commit if the batch commits.
+_batch_deferred_ledger: _ctxvars.ContextVar[Optional[list[dict[str, Any]]]] = _ctxvars.ContextVar(
+    "skill_batch_deferred_ledger", default=None)
+
+
+def _commit_post_effects(
+    action,
+    name,
+    result,
+    *,
+    file_path,
+    absorbed_into,
+    task_id,
+    session_id,
+    ledger_before,
+    ledger_after=None,
+) -> None:
+    """Commit ledger, prompt-cache, and curator usage side effects for one confirmed mutation."""
     with suppress(Exception):
         from tools import skill_ledger as _ledger
-        _post = _find_skill(name)
-        # delete: consolidation vs prune, and whether the recoverable archive handled it
         _evidence = ({"absorbed_into": absorbed_into, "archived": bool(result.get("_archived"))}
                      if action == "delete" else {})
         _evidence.update({k: v for k, v in (("session_id", session_id), ("file_path", file_path)) if v})
-        _ledger.record_mutation(
-            action, name, before=ledger_before if ledger_before is not None else [],
-            after_root=_post["path"] if _post else None, evidence=_evidence)
+        if ledger_after is not None:
+            _ledger.append_entry(
+                action, name,
+                before=ledger_before if ledger_before is not None else [],
+                after=ledger_after,
+                evidence=_ledger.merge_mutation_evidence(_evidence),
+            )
+        else:
+            _post = _find_skill(name)
+            _ledger.record_mutation(
+                action, name, before=ledger_before if ledger_before is not None else [],
+                after_root=_post["path"] if _post else None, evidence=_evidence)
     with suppress(Exception):
         from agent.prompt_builder import clear_skills_system_prompt_cache
         clear_skills_system_prompt_cache(clear_snapshot=True)
-    # Curator telemetry: only the background review fork marks a skill agent-created
-    # (foreground creates belong to the user). A recoverable curator archive keeps its
-    # record as STATE_ARCHIVED (`hermes curator status`/`restore`); only a hard delete forgets.
     with suppress(Exception):
         from tools.skill_usage import bump_patch, forget, record_created
-        # During the curator consolidation pass, a verified consolidation must be RECOVERABLE: archival into
-        # ~/.hermes/skills/.archive/ is documented as the maximum destructive action the curator may take,
-        # and `hermes curator restore` promises the skill can be brought back. Route through the recoverable
-        # archive primitive instead of permanent rmtree so a misjudged consolidation can be undone (#29912).
-        # Foreground, user-directed deletes keep their existing hard-delete semantics.
         from tools.skill_provenance import is_background_review
         if action == "create":
             record_created(name, agent_created=is_background_review(),
@@ -786,6 +879,58 @@ def _record_success(action, name, result, *, file_path, absorbed_into, task_id,
             bump_patch(name, action=action, task_id=task_id, session_id=session_id)
         elif action == "delete" and not result.get("_archived"):
             forget(name)
+
+
+def _flush_deferred_batch_effects(deferred: list[dict[str, Any]]) -> None:
+    """Flush buffered batch mutations only after the whole batch commits without rollback."""
+    for item in deferred:
+        _commit_post_effects(
+            item["action"],
+            item["name"],
+            item["result"],
+            file_path=item["file_path"],
+            absorbed_into=item["absorbed_into"],
+            task_id=item["task_id"],
+            session_id=item["session_id"],
+            ledger_before=item["before"],
+            ledger_after=item["after"],
+        )
+
+
+def _record_success(action, name, result, *, file_path, absorbed_into, task_id,
+                    session_id, ledger_before) -> None:
+    """Best-effort post-mutation side effects (never break the tool): ledger, prompt-cache
+    clear, curator telemetry (which fires ``on_skill_lifecycle`` for plugins)."""
+    deferred = _batch_deferred_ledger.get()
+    if deferred is not None:
+        ledger_after = []
+        with suppress(Exception):
+            from tools import skill_ledger as _ledger
+            _post = _find_skill(name)
+            if _ledger.ledger_enabled():
+                ledger_after = _ledger.snapshot_paths(_post["path"] if _post else None)
+        deferred.append({
+            "action": action,
+            "name": name,
+            "result": result,
+            "file_path": file_path,
+            "absorbed_into": absorbed_into,
+            "task_id": task_id,
+            "session_id": session_id,
+            "before": ledger_before,
+            "after": ledger_after,
+        })
+        return
+    _commit_post_effects(
+        action,
+        name,
+        result,
+        file_path=file_path,
+        absorbed_into=absorbed_into,
+        task_id=task_id,
+        session_id=session_id,
+        ledger_before=ledger_before,
+    )
 
 
 def skill_manage(

@@ -441,6 +441,8 @@ def _cmd_ledger(args) -> int:
             extra = f"  → absorbed into '{evidence['absorbed_into']}'"
         elif evidence.get("rollback_target"):
             extra = f"  → rollback of {evidence['rollback_target']}"
+        elif evidence.get("verdict"):
+            extra = f"  [{evidence['verdict']}]"
         print(
             f"{r.get('id', '?'):<14} {_fmt_ts(r.get('ts')):<12} "
             f"{r.get('actor', '?'):<8} {r.get('action', '?'):<12} "
