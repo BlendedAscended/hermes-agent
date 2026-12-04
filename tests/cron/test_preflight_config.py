@@ -56,6 +56,12 @@ def _job(**overrides):
     return job
 
 
+def _no_floor(tmp_path, extra=""):
+    """Turn the fleet floor off (ADR-309 D6): every job otherwise has a chain, and a chain skips the
+    missing-key check because the floor may rescue the run."""
+    (tmp_path / "config.yaml").write_text(extra + "cron:\n  fallback_floor: false\n", encoding="utf-8")
+
+
 class _AuthErrorFactory:
     """Raise a real AuthError from hermes_cli.auth."""
 
@@ -112,6 +118,7 @@ class TestMissingProviderKeyBlocks:
     def test_missing_key_blocked_config_no_agent(self, tmp_path):
         """Missing provider key (AuthError, no fallback chain) → blocked_config,
         agent never constructed, no LLM run burned."""
+        _no_floor(tmp_path)
         job = _job()
         with cron_jobs.use_cron_store(tmp_path):
             cron_jobs.save_jobs([job])
@@ -127,6 +134,7 @@ class TestMissingProviderKeyBlocks:
     def test_single_alert_across_two_ticks_and_blocked_status(self, tmp_path):
         """Two ticks of a blocked job through run_one_job deliver exactly ONE
         alert and persist last_status='blocked_config'."""
+        _no_floor(tmp_path)
         job = _job(failure_deliver="slack:alerts")
         deliveries = []
 
@@ -190,14 +198,9 @@ class TestMissingProviderKeyBlocks:
         assert error is None
 
     def test_global_chain_does_not_rescue_a_pinned_job(self, tmp_path):
-        """A pinned job never walks the global chain (#100437), so the chain must not skip the
-        missing-key check for it either: block before the agent is built."""
-        (tmp_path / "config.yaml").write_text(
-            "fallback_providers:\n"
-            "  - provider: openrouter\n"
-            "    model: z-ai/glm-5.2\n",
-            encoding="utf-8",
-        )
+        """A pinned job never walks the global chain (#100437), so with the floor off the chain
+        must not skip the missing-key check for it either: block before the agent is built."""
+        _no_floor(tmp_path, "fallback_providers:\n  - provider: openrouter\n    model: z-ai/glm-5.2\n")
         calls = []
 
         def resolve(**kwargs):
@@ -219,6 +222,31 @@ class TestMissingProviderKeyBlocks:
         assert "provider credential missing" in (error or "")
         assert "openrouter" not in calls
 
+    def test_floor_rescues_a_pinned_job_without_the_global_chain(self, tmp_path):
+        """ADR-309 D6: a dead credential stops the lane, not the work. The pinned job runs on the
+        floor and still never touches the global chain."""
+        (tmp_path / "config.yaml").write_text(
+            "fallback_providers:\n  - provider: openrouter\n    model: z-ai/glm-5.2\n", encoding="utf-8")
+        calls = []
+
+        def resolve(**kwargs):
+            calls.append(kwargs.get("requested"))
+            if kwargs.get("requested") == "anthropic":
+                from hermes_cli.auth import AuthError
+
+                raise AuthError("no key")
+            return {**_RUNTIME, "provider": kwargs.get("requested")}
+
+        job = _job(provider="anthropic", model="claude-sonnet-5")
+        with cron_jobs.use_cron_store(tmp_path):
+            cron_jobs.save_jobs([job])
+            success, _output, _final_response, error, agent_constructed = \
+                _run_job_patched(job, tmp_path, resolve=resolve)
+
+        assert (success, error, agent_constructed) == (True, None, True)
+        assert "deepseek" in calls
+        assert "openrouter" not in calls
+
 
 class TestHealthyJobUnaffected:
     def test_healthy_job_runs_normally(self, tmp_path):
@@ -236,6 +264,7 @@ class TestHealthyJobUnaffected:
     def test_recovery_clears_alert_marker(self, tmp_path):
         """After a blocked tick, a healthy tick clears the alert-dedup marker
         so a FUTURE config break re-alerts."""
+        _no_floor(tmp_path)
         job = _job()
         with cron_jobs.use_cron_store(tmp_path):
             cron_jobs.save_jobs([job])
