@@ -66,7 +66,7 @@ def test_cron_env_settings_resolve_from_the_served_profile(two_homes):
         token = set_secret_scope(build_profile_secret_scope(alpha))
         try:
             assert sched._cron_inactivity_seconds() == 222.0
-            _preflight_check_provider_key({"id": "j"}, {"cron": {}})
+            _preflight_check_provider_key({"id": "j"}, {"cron": {"fallback_floor": False}})
             assert captured["target_model"] == ""  # alpha has no HERMES_MODEL; default's must not leak
             with pytest.raises(RuntimeError, match="no model configured"):
                 sched._load_cron_job_config({"id": "j", "name": "j", "prompt": "x"}, "j", "j")

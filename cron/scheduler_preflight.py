@@ -92,8 +92,9 @@ def cron_default_provider(cfg: dict) -> str:
 def _preflight_check_provider_key(job: dict, cfg: dict) -> Optional[str]:
     """READ-ONLY probe: would provider resolution fail for lack of a key? Mirrors run_job's
     requested-provider computation. Skipped when the job has a fallback chain — auth-fallback may
-    legitimately rescue a missing primary key. A pinned job has none (``_job_fallback_chain``), so
-    its missing key blocks even when the global chain is configured."""
+    legitimately rescue a missing primary key. Every job has the fleet floor unless it opts out or
+    the floor is off (``_job_fallback_chain``); a pinned job never borrows the global chain, so
+    without its own chain or the floor its missing key blocks even when the global chain is set."""
     try:
         if _sched._job_fallback_chain(job, cfg):
             return None

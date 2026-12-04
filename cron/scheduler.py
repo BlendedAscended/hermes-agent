@@ -47,7 +47,7 @@ from hermes_cli._subprocess_compat import windows_hide_flags
 from hermes_cli.config import (
     load_config, load_config_readonly)
 from hermes_cli.config_backend import ConfigBackendUnavailable
-from hermes_cli.fallback_config import get_fallback_chain, scoped_fallback_chain
+from hermes_cli.fallback_config import _entry_identity, get_fallback_chain, scoped_fallback_chain
 from hermes_time import now as _hermes_now, safe_strftime
 from agent.interrupt_compat import request_hard_interrupt
 from agent.delegation_context import (
@@ -99,36 +99,63 @@ def _job_route_pinned(job: dict) -> bool:
     return any(isinstance(job.get(k), str) and job[k].strip() for k in ("provider", "model", "base_url"))
 
 
+# Fleet rule (ADR-309 D6): every unattended ladder ends at this route, so a job that hits a 429,
+# quota or outage finishes on the floor instead of failing. ``cron.fallback_floor`` replaces it
+# with another provider/model mapping; ``false`` turns the floor off.
+_DEFAULT_FALLBACK_FLOOR = {"provider": "deepseek", "model": "deepseek-flash"}
+
+
+def _cron_fallback_floor(cfg: Any) -> Optional[dict]:
+    cron_cfg = (cfg.get("cron") or {}) if isinstance(cfg, dict) else {}
+    floor = (cron_cfg.get("fallback_floor", _DEFAULT_FALLBACK_FLOOR)
+             if isinstance(cron_cfg, dict) else _DEFAULT_FALLBACK_FLOOR)
+    entries = get_fallback_chain({"fallback_providers": floor}) if floor else []
+    return entries[0] if entries else None
+
+
 def _job_fallback_chain(job: dict, cfg: Any) -> Optional[list]:
     """The fallback chain this job may walk, at credential resolution AND mid-run (#100437).
 
     A pinned job never borrows the global ``fallback_providers`` chain, the same rule a pinned
     ``delegate_task`` child follows (``scoped_fallback_chain``): a chain entry is a different
-    provider and usually a different model, which is exactly what the pin ruled out. Same-provider
-    credential-pool rotation is not the chain and still applies. Unpinned jobs inherit the chain.
+    provider and usually a different model, which is exactly what the pin ruled out. A job may
+    declare its own ``fallback_providers``; unpinned jobs without one inherit the global chain.
+    Same-provider credential-pool rotation is not the chain and still applies.
+
+    Every chain then ends at the fleet floor (``_cron_fallback_floor``), pinned or not, unless the
+    floor is already a rung or is the job's own pinned route. ``fallback_providers: []`` on the job
+    opts out entirely, for a route that must never leave its provider (a zone-local PHI route).
     """
-    return scoped_fallback_chain(
-        get_fallback_chain(cfg), None, pinned=_job_route_pinned(job), owner="cron job")
+    declared = job.get("fallback_providers")
+    if declared == []:
+        return None
+    pinned = _job_route_pinned(job)
+    chain = scoped_fallback_chain(get_fallback_chain(cfg), declared, pinned=pinned, owner="cron job") or []
+    floor = _cron_fallback_floor(cfg)
+    if floor is None or (pinned and _entry_identity(job) == _entry_identity(floor)):
+        return chain or None
+    # get_fallback_chain drops the floor when an earlier rung already targets the same route.
+    return get_fallback_chain({"fallback_providers": chain + [floor]})
 
 
 def _fallback_chain_phrase(job: Optional[dict] = None) -> str:
-    """Backup-provider clause for a provider-failure notice: "pinned, no fallback" vs "the backups
-    failed too" vs "none configured" (most installs). Fails open to "the backups failed too" if
-    config can't be read — never crash delivery.
+    """Backup-provider clause for a provider-failure notice: "the backups failed too" vs "pinned,
+    no rung" vs "none configured". Fails open to "the backups failed too" if config can't be read —
+    never crash delivery.
     """
-    if job is not None and _job_route_pinned(job):
-        return (
-            "This job is pinned to its own provider/model, so it does not fall back to "
-            f"`fallback_providers`; `hermes cron edit {job.get('id')} --unpin` lets it follow the "
-            "main model and its fallback chain."
-        )
     try:
-        cfg = load_config() or {}
-        chain = get_fallback_chain(cfg)
+        chain = _job_fallback_chain(job or {}, load_config() or {})
     except Exception:
         return "No backup provider succeeded either."
     if chain:
         return "No backup provider succeeded either."
+    if job is not None and _job_route_pinned(job):
+        return (
+            "This job is pinned to its own provider/model and has no fallback rung (it is the floor "
+            "route, it sets `fallback_providers: []`, or `cron.fallback_floor` is off); "
+            f"`hermes cron edit {job.get('id')} --unpin` lets it follow the main model and its "
+            "fallback chain."
+        )
     return (
         "No backup provider is configured — add one with `hermes fallback add`, "
         "or set a cron-wide default via `cron.model` + `cron.model_provider` in config.yaml."
@@ -1704,8 +1731,8 @@ def _resolve_job_runtime(job: dict, job_id: str, jc: _CronJobConfig) -> tuple[di
     """Resolve the runtime, walking the fallback chain on auth/transient-network errors. Returns
     ``(runtime, model)``; provider+model swap atomically (never swap only the provider while keeping
     a paid primary model). Provider precedence: per-job pin > cron.model_provider > persisted
-    global config (None lets resolve_runtime_provider read it). A pinned job has no chain here
-    (``_job_fallback_chain``): its resolve failure is the job's failure."""
+    global config (None lets resolve_runtime_provider read it). A pinned job walks only its own
+    declared chain plus the fleet floor (``_job_fallback_chain``), never the global chain."""
     from hermes_cli.runtime_provider import (
         resolve_runtime_provider, format_runtime_provider_error)
     from hermes_cli.auth import AuthError
@@ -2424,8 +2451,8 @@ def _resolve_cron_agent_setup(job: dict, job_id: str, job_name: str, jc) -> _Cro
     setup.reasoning_config = _resolve_job_reasoning_config(
         job, _cfg if isinstance(_cfg, dict) else {}, str(setup.model)
     )
-    # Mid-run provider ladder: same rule as resolution above, so a pinned job cannot be swapped
-    # onto the global chain by a 5xx/429 either.
+    # Mid-run provider ladder: same chain as resolution above, so a 5xx/429 moves a pinned job to its
+    # declared rungs and the fleet floor, never onto the global chain.
     setup.fallback_model = _job_fallback_chain(job, _cfg)
     setup.credential_pool = _load_credential_pool(setup.runtime, job_id)
     # MCP servers must be registered before AIAgent is constructed.

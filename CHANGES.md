@@ -1,3 +1,11 @@
+## 2026-12-04 01:36 (UTC) — Cron jobs honor their own fallback chain and end at the deepseek-flash floor (ADR-309 D6.3)
+
+**Changes:**
+- `cron/scheduler.py`: `_job_fallback_chain` reads the job's `fallback_providers` and appends the floor (`deepseek-flash@deepseek`) to every chain, pinned or not; pinned jobs still never borrow the global chain (#100437). `cron.fallback_floor` swaps or disables the floor; `fallback_providers: []` opts a job out (zone local PHI routes).
+- `cron/scheduler_preflight.py`, `tools/delegate_tool_config.py`: docstrings follow the new rule. The missing key preflight is skipped when the floor can rescue a run.
+- Tests: `tests/cron/test_cron_pinned_job_fallback.py` rewritten (31 passed, mutation checked); preflight tests that assume no chain set `cron.fallback_floor: false`. `tests/cron`: 32 failures, all present on base 014328d.
+- Behavior change: pinned cron jobs that failed on a lane 429 or outage now finish on the floor. Not live until the fleet pin moves past 508af7d.
+
 ## 2026-12-03 00:28 (UTC): Record curator write gate verdicts in skill ledger and gate automatic archival (t_a74239e5)
 
 **Changes:**

@@ -11,6 +11,8 @@ from cron.scheduler_preflight import _preflight_check_provider_key
 from cron.scheduler_provider import _profile_cron_scope
 
 JOB = {"id": "7a6ae427c1d8", "name": "radar", "provider": "openai-codex", "model": "gpt-5.6-sol"}
+# The fleet floor (ADR-309 D6) would give the job a chain and skip the missing-key verdict.
+_NO_FLOOR = {"cron": {"fallback_floor": False}}
 
 
 @pytest.fixture
@@ -36,11 +38,11 @@ def _scope(reason: str) -> tuple:
 def test_missing_codex_credential_verdict_names_the_home_it_read(two_homes):
     root, alpha = two_homes
 
-    reason = _preflight_check_provider_key(JOB, {"cron": {}})
+    reason = _preflight_check_provider_key(JOB, _NO_FLOOR)
     assert reason
     assert _scope(reason) == ("default", str(root))
 
     # Multiplex tick of a satellite profile: the verdict names alpha, not the gateway's launch home.
     with _profile_cron_scope(alpha):
-        reason = _preflight_check_provider_key(JOB, {"cron": {}})
+        reason = _preflight_check_provider_key(JOB, _NO_FLOOR)
     assert reason and _scope(reason) == ("alpha", str(alpha))
