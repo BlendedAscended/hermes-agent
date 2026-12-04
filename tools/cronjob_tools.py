@@ -903,6 +903,19 @@ def _update_core_fields(job: dict[str, Any], a: dict[str, Any], updates: dict[st
         updates["provider"] = _normalize_optional_job_value(a["provider"])
     if a["pinned"] is not None:
         updates["pinned"] = bool(a["pinned"])
+    if a["fallback_providers"] is not None:
+        # User-owned like the model pin (not forwarded by the agent handler). "" removes the job's
+        # chain, [] opts out of every fallback, a list replaces the chain (ADR-309 D6).
+        chain = a["fallback_providers"]
+        if chain == "":
+            updates["fallback_providers"] = None
+        elif isinstance(chain, list) and all(
+                isinstance(e, dict) and str(e.get("provider") or "").strip() and str(e.get("model") or "").strip()
+                for e in chain):
+            updates["fallback_providers"] = [
+                {"provider": str(e["provider"]).strip(), "model": str(e["model"]).strip()} for e in chain]
+        else:
+            return "fallback_providers must be a list of {provider, model} routes, [] or \"\""
     if a["base_url"] is not None:
         updates["base_url"] = _normalize_optional_job_value(a["base_url"], strip_trailing_slash=True)
     if a["reasoning_effort"] is not None:
@@ -1093,7 +1106,8 @@ def cronjob(
     pinned: Optional[bool] = None,
     interpreter: Optional[str] = None,
     timezone: Optional[str] = None,
-    grace_minutes: Optional[int | str] = None) -> str:
+    grace_minutes: Optional[int | str] = None,
+    fallback_providers: Optional[list[dict[str, Any]] | str] = None) -> str:
     """Unified cron job management tool."""
     a = dict(locals())
     try:

@@ -55,3 +55,23 @@ def test_cron_timezone_and_grace_flags():
     assert edited.grace_minutes == ""
 
     assert parser.parse_args(["cron", "edit", "j"]).timezone is None
+
+
+def test_cron_edit_fallback_flags():
+    parser = _build()
+    ns = parser.parse_args(["cron", "edit", "j", "--fallback", "deepseek:deepseek-v4-pro",
+                            "--fallback", "openrouter:z-ai/glm-5.2:free"])
+    assert ns.fallback == ["deepseek:deepseek-v4-pro", "openrouter:z-ai/glm-5.2:free"]
+    assert ns.fallback_mode is None
+    assert parser.parse_args(["cron", "edit", "j", "--no-fallback"]).fallback_mode == "off"
+    assert parser.parse_args(["cron", "edit", "j", "--clear-fallback"]).fallback_mode == "clear"
+    neither = parser.parse_args(["cron", "edit", "j"])
+    assert (neither.fallback, neither.fallback_mode) == (None, None)
+
+
+def test_cron_edit_fallback_flags_are_exclusive():
+    import pytest
+
+    parser = _build()
+    with pytest.raises(SystemExit):
+        parser.parse_args(["cron", "edit", "j", "--fallback", "deepseek:deepseek-v4-pro", "--no-fallback"])

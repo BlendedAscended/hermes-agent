@@ -186,6 +186,16 @@ def build_cron_parser(subparsers, *, cmd_cron: Callable) -> None:
         help="Release the job's model pin so it follows the main agent model again.")
     cron_edit.add_argument("--provider", dest="model_provider",
         help="Inference provider paired with --model. Pass empty string to clear.")
+    _fallback = cron_edit.add_mutually_exclusive_group()
+    _fallback.add_argument("--fallback", dest="fallback", action="append", metavar="PROVIDER:MODEL",
+        help="Set this job's own fallback chain, tried in order after its primary and before the "
+            "fleet floor (cron.fallback_floor). Repeatable; replaces any existing chain.")
+    _fallback.add_argument("--no-fallback", dest="fallback_mode", action="store_const", const="off",
+        help="Opt this job out of every fallback, the fleet floor included (a route that must "
+            "stay on its provider).")
+    _fallback.add_argument("--clear-fallback", dest="fallback_mode", action="store_const", const="clear",
+        help="Remove the job's own chain: it inherits the default again (global chain if unpinned) "
+            "plus the fleet floor.")
     cron_edit.add_argument("--reasoning-effort", dest="reasoning_effort",
         help="Pin this job's reasoning (thinking) effort: none, minimal, low, "
             "medium, high, xhigh, max, or ultra. Pass empty string to clear "

@@ -512,6 +512,9 @@ def _format_job(job: dict[str, Any]) -> dict[str, Any]:
     for key in _FORMAT_JOB_OPTIONAL_KEYS:
         if job.get(key):
             result[key] = True if key == "no_agent" else job[key]
+    if isinstance(job.get("fallback_providers"), list):
+        # [] is meaningful (opted out of every fallback), so it is shown, not dropped as falsy.
+        result["fallback_providers"] = job["fallback_providers"]
     stored_refs = job.get("context_from") or []
     if isinstance(stored_refs, str):
         stored_refs = [stored_refs]
