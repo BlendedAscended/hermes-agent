@@ -1146,6 +1146,7 @@ class _TargetDelivery:
     opened_thread_id: Optional[str]
     live_adapter_ready: bool = False
     force_document: bool = False  # [[as_document]]: images go unrecompressed
+    exact_outbound_grant: bool = False  # shared_delivery_targets: pin exact thread, fail closed on fallback
     live_error: Optional[str] = None  # the live lane's own rejection string, e.g. "send_path_degraded"
     # The adapter's SendResult.retryable verdict for live_error (carried by DeliverySendError on the
     # exception arm, read off the SendResult on the unconfirmed arm). The string alone is ambiguous —
@@ -1305,6 +1306,9 @@ def _live_route_metadata(t: _TargetDelivery) -> tuple[Optional[str], dict, dict]
     # Relay egress discriminators (scope_id / user_id) from the persisted origin: the adapter's caches are cold
     # after a restart. See cron/scheduler_delivery_origin.py.
     _origin.stamp_origin_discriminators(t, route_metadata, media_metadata)
+    if t.exact_outbound_grant:
+        route_metadata["strict_exact_thread"] = True
+        media_metadata["strict_exact_thread"] = True
     return route_thread_id, route_metadata, media_metadata
 
 
@@ -1491,7 +1495,7 @@ def _seed_live_delivery_sessions(t: _TargetDelivery, delivered_message_id) -> No
     # in_channel: CREATE + seed the flat session (the mirror only APPENDS to an existing one). Same
     # `inchannel_continuable` gate as the flatten in _deliver_result (must not drift). Origin
     # seed without mirror opt-in; others only via _inchannel_seed_allowed (user-less seed = orphan).
-    if t.in_channel_surface and t.inchannel_continuable and not thread_seeded:
+    if t.in_channel_surface and t.inchannel_continuable and not thread_seeded and t.thread_id is None:
         inchannel_seeded = _seed_cron_channel_session(
             job, t.runtime_adapter, t.platform_name, t.chat_id, t.mirror_text,
             user_id=t.origin_user_id, **seed_kwargs)
@@ -1557,10 +1561,20 @@ def _deliver_via_live_adapter(
         # payload is already assumed delivered (#38922). Record the skipped attachments so the drop is
         # visible rather than silently lost.
         if (topic_name := _named_dm_topic(t)) is not None and adapter_ok and not timed_out:
-            adapter_ok = _resolve_named_dm_topic(
-                t, topic_name, media_metadata, delivery_errors, len(media_files), refresh=False) or bool(text_to_send)
+            if t.exact_outbound_grant:
+                _note_target_error(
+                    job,
+                    f"exact outbound grant cannot target named Telegram DM topic {topic_name!r}",
+                    delivery_errors,
+                )
+                t.live_retryable = False
+                adapter_ok = False
+            else:
+                adapter_ok = _resolve_named_dm_topic(
+                    t, topic_name, media_metadata, delivery_errors, len(media_files), refresh=False) or bool(text_to_send)
         if adapter_ok and not timed_out and media_files:
-            _live_send_media(t, media_metadata, media_files, delivery_errors, unverified_targets, topic_name)
+            _live_send_media(t, media_metadata, media_files, delivery_errors, unverified_targets,
+                             None if t.exact_outbound_grant else topic_name)
         elif timed_out and media_files:
             _note_target_error(job, f"{len(media_files)} media attachment(s) not delivered to {t.where} "
                                "(live adapter confirmation timed out)", delivery_errors)
@@ -1594,6 +1608,13 @@ def _deliver_standalone(
             target_errors.append(f"relay delivery to {t.where} failed")
         delivery_errors.extend(target_errors)
         return
+    if t.exact_outbound_grant:
+        # Exact shared_delivery_targets grants authorize ONLY the primary's scoped live adapter,
+        # never an unscoped standalone send or delivery-ledger replay that drops strict_exact_thread.
+        if not target_errors:
+            target_errors.append(f"exact outbound grant delivery to {t.where} failed")
+        delivery_errors.extend(target_errors)
+        return False
     result, err = _standalone_send(t, content, media_files)
     partial = False
     if err is None and result and result.get("error"):
@@ -1695,6 +1716,10 @@ def _prepare_target_delivery(
         _note_target_error(job, resolve_err, delivery_errors)
         return None
     transport, pconfig, runtime_adapter, target_adapters = resolved
+    from cron.shared_delivery import OutboundDeliveryRoute
+    exact_outbound_grant = isinstance(adapters, _preflight.SharedRouteAdapters) and isinstance(
+        adapters.authorized_route(platform, target), OutboundDeliveryRoute
+    )
 
     # Live send needs a RUNNING loop, not just an adapter. Computed ONCE so the in_channel
     # thread_id clear below stays in lockstep with the seed (standalone cannot seed flat).
@@ -1717,7 +1742,7 @@ def _prepare_target_delivery(
             "Job '%s': cron_continuable_surface=in_channel not supported on %s, using thread",
             job.get("id", "?"), platform_name)
         in_channel_surface = False
-    if in_channel_surface and inchannel_continuable and live_adapter_ready:
+    if not exact_outbound_grant and in_channel_surface and inchannel_continuable and live_adapter_ready:
         # Force flat (D2): an inherited thread_id would never match the flat seed (None). Gated
         # on `inchannel_continuable` (SAME gate as the seed) AND `live_adapter_ready` (fallback
         # never seeds). Stay AFTER mirror_this_target/origin_user_id (need ORIGINAL thread_id).
@@ -1728,7 +1753,8 @@ def _prepare_target_delivery(
     # this: it posts flat and _seed_cron_channel_session CREATES the session.
     opened_thread_id: Optional[str] = None
     if (
-        mirror_this_target
+        not exact_outbound_grant
+        and mirror_this_target
         and not in_channel_surface
         and runtime_adapter is not None
         and loop is not None
@@ -1749,7 +1775,8 @@ def _prepare_target_delivery(
         origin=origin, origin_target=origin_target, origin_user_id=origin_user_id,
         is_dm_target=is_dm_target, mirror_text=mirror_text, mirror_this_target=mirror_this_target,
         in_channel_surface=in_channel_surface, inchannel_continuable=inchannel_continuable,
-        opened_thread_id=opened_thread_id, live_adapter_ready=live_adapter_ready)
+        opened_thread_id=opened_thread_id, live_adapter_ready=live_adapter_ready,
+        exact_outbound_grant=exact_outbound_grant)
 
 
 def _unresolved_delivery_outcome(job: dict, for_failure: bool, skipped: list) -> Optional[str]:

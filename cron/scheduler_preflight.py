@@ -267,12 +267,12 @@ class SharedRouteAdapters:
     def __bool__(self) -> bool:
         return bool(self._primary) and bool(self._routes)
 
-    def get(self, platform, target=None, default=None):
+    def authorized_route(self, platform, target=None):
+        """Return the matching primary/outbound route for ``target`` if this profile is authorized, else None."""
         if not target or self._dispatch_routes is None:
-            return default
-        adapter = self._primary.get(platform)
-        if adapter is None:
-            return default
+            return None
+        if self._primary.get(platform) is None:
+            return None
         platform_key = str(getattr(platform, "value", platform)).lower()
         chat_id = str(target.get("chat_id") or "") or None
         thread_id = target.get("thread_id")
@@ -290,7 +290,14 @@ class SharedRouteAdapters:
         # chat; elsewhere (Discord, Feishu) the adapter sends to the thread id alone, so a routed
         # chat_id plus a foreign thread_id would reach any thread the bot sees (#147602).
         thread_escapes = bool(thread_id) and platform_key not in _CHAT_SCOPED_THREAD_PLATFORMS
-        for route in self._routes:
+        from cron.shared_delivery import OutboundDeliveryRoute
+        # Prefer explicit shared_delivery_targets grants over inbound profile_routes so a matching
+        # satellite inbound thread route cannot shadow strict_exact_thread enforcement.
+        ordered_routes = sorted(
+            self._routes,
+            key=lambda r: 0 if isinstance(r, OutboundDeliveryRoute) else 1,
+        )
+        for route in ordered_routes:
             if str(route.platform).lower() != platform_key:
                 continue
             if not (route.chat_id or route.thread_id or route.user_id):
@@ -303,8 +310,18 @@ class SharedRouteAdapters:
             matched = dict(guild_id=route.guild_id, chat_id=chat_id, thread_id=thread_id, user_id=route_user_id)
             if not route.matches(str(route.platform), **matched):
                 continue
+            # Explicit shared_delivery_targets grants are strictly outbound and enforce exact
+            # thread_id equality in OutboundDeliveryRoute.matches(), so inbound profile_routes
+            # owning the same chat_id must not veto cron egress.
+            if isinstance(route, OutboundDeliveryRoute):
+                return route
             if self._dispatch_winner(route, matched, platform_key).profile == route.profile:
-                return adapter
+                return route
+        return None
+
+    def get(self, platform, target=None, default=None):
+        if self.authorized_route(platform, target) is not None:
+            return self._primary.get(platform, default)
         return default
 
     def _dispatch_winner(self, route, matched, platform_key):

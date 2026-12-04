@@ -377,13 +377,15 @@ def _thread_body(text: str, thread_id: Optional[str]) -> dict[str, Any]:
     return body
 
 
-def _create_kwargs(chat_id: str, body: dict[str, Any]) -> dict[str, Any]:
+def _create_kwargs(chat_id: str, body: dict[str, Any], *, strict_exact_thread: bool = False) -> dict[str, Any]:
     """messages.create kwargs. With ``thread.name`` we MUST pass
-    ``messageReplyOption=REPLY_MESSAGE_FALLBACK_TO_NEW_THREAD`` — the default silently
-    ignores thread.name; FALLBACK (vs OR_FAIL) still delivers when the thread is gone."""
+    ``messageReplyOption=REPLY_MESSAGE_FALLBACK_TO_NEW_THREAD`` (or ``REPLY_MESSAGE_OR_FAIL`` when
+    ``strict_exact_thread`` pins the thread) — the default silently ignores ``thread.name``."""
     kwargs: dict[str, Any] = {"parent": chat_id, "body": body}
     if (body.get("thread") or {}).get("name"):
-        kwargs["messageReplyOption"] = "REPLY_MESSAGE_FALLBACK_TO_NEW_THREAD"
+        kwargs["messageReplyOption"] = (
+            "REPLY_MESSAGE_OR_FAIL" if strict_exact_thread else "REPLY_MESSAGE_FALLBACK_TO_NEW_THREAD"
+        )
     return kwargs
 
 
@@ -1082,6 +1084,7 @@ class GoogleChatAdapter(BasePlatformAdapter):
         """Send a text message; ``metadata`` may carry ``thread_id``. A tracked typing card is
         patched in place (delete would leave a "Message deleted" tombstone) with the first
         chunk, further chunks are new messages; ``_keep_typing`` is paused meanwhile."""
+        strict_exact_thread = bool(isinstance(metadata, dict) and metadata.get("strict_exact_thread"))
         thread_id = self._resolve_thread_id(reply_to, metadata, chat_id=chat_id)
         self.pause_typing_for_chat(chat_id)
         try:
@@ -1090,7 +1093,7 @@ class GoogleChatAdapter(BasePlatformAdapter):
             if not chunks:
                 return SendResult(success=False, error="empty message")
             last_result: Optional[SendResult] = None
-            typing_msg_name = self._typing_messages.pop(chat_id, None)
+            typing_msg_name = None if strict_exact_thread else self._typing_messages.pop(chat_id, None)
             if typing_msg_name == _TYPING_CONSUMED_SENTINEL:
                 typing_msg_name = None
             patched_typing = False
@@ -1102,7 +1105,8 @@ class GoogleChatAdapter(BasePlatformAdapter):
                         last_result = await self._patch_message(typing_msg_name, body)
                         patched_typing = True
                     else:
-                        last_result = await self._create_message(chat_id, body)
+                        last_result = await self._create_message(
+                            chat_id, body, strict_exact_thread=strict_exact_thread)
                 except HttpError as exc:
                     status = _http_status(exc)
                     if status == 403:
@@ -1116,7 +1120,8 @@ class GoogleChatAdapter(BasePlatformAdapter):
                         if idx == 0 and typing_msg_name:
                             logger.info("[GoogleChat] Typing card disappeared; creating new message")
                             typing_msg_name = None
-                            last_result = await self._create_message(chat_id, body)
+                            last_result = await self._create_message(
+                                chat_id, body, strict_exact_thread=strict_exact_thread)
                             continue
                         logger.info("[GoogleChat] send target 404; skipping")
                         return SendResult(success=False, error="target not found")
@@ -1137,11 +1142,12 @@ class GoogleChatAdapter(BasePlatformAdapter):
 
     async def send_card(self, chat_id: str, card: dict[str, Any], metadata: Optional[dict[str, Any]] = None) -> SendResult:
         body: dict[str, Any] = {"cardsV2": [card]}
+        strict_exact_thread = bool(isinstance(metadata, dict) and metadata.get("strict_exact_thread"))
         thread_id = self._resolve_thread_id(None, metadata, chat_id=chat_id)
         if thread_id:
             body["thread"] = {"name": thread_id}
         try:
-            result = await self._create_message(chat_id, body)
+            result = await self._create_message(chat_id, body, strict_exact_thread=strict_exact_thread)
             result.raw_response = result.raw_response or {"cardsV2": body["cardsV2"]}
             return result
         except HttpError as exc:
@@ -1263,7 +1269,7 @@ class GoogleChatAdapter(BasePlatformAdapter):
                     return str(metadata[key])
         if reply_to and "/threads/" in reply_to and "/messages/" not in reply_to:
             return reply_to
-        if metadata and metadata.get("job_id"):
+        if metadata and (metadata.get("job_id") or metadata.get("strict_exact_thread")):
             return None
         return (self._last_inbound_thread.get(chat_id) or None) if chat_id else None
 
@@ -1302,9 +1308,11 @@ class GoogleChatAdapter(BasePlatformAdapter):
             except Exception:
                 logger.debug("[GoogleChat] outbound thread-count incr failed", exc_info=True)
 
-    async def _create_message(self, chat_id: str, body: dict[str, Any]) -> SendResult:
+    async def _create_message(
+        self, chat_id: str, body: dict[str, Any], *, strict_exact_thread: bool = False,
+    ) -> SendResult:
         """POST spaces/{space}/messages via REST (with retry), returning SendResult."""
-        kwargs = _create_kwargs(chat_id, body)
+        kwargs = _create_kwargs(chat_id, body, strict_exact_thread=strict_exact_thread)
         resp = await self._call_with_retry(
             lambda: self._chat_api.spaces().messages().create(**kwargs).execute(http=self._new_authed_http()),
             op_name="messages.create",
@@ -1404,13 +1412,15 @@ class GoogleChatAdapter(BasePlatformAdapter):
         metadata: Optional[dict[str, Any]] = None,
     ) -> SendResult:
         """Send an inline image via URL (no upload); patches the typing card when tracked."""
+        strict_exact_thread = bool(isinstance(metadata, dict) and metadata.get("strict_exact_thread"))
         thread_id = self._resolve_thread_id(reply_to, metadata, chat_id=chat_id)
         text = "\n".join(([caption] if caption else []) + [image_url])
         try:
-            patched = await self._consume_typing_card_with_text(chat_id, text)
+            patched = None if strict_exact_thread else await self._consume_typing_card_with_text(chat_id, text)
             if patched is not None:
                 return patched
-            return await self._create_message(chat_id, _thread_body(text, thread_id))
+            return await self._create_message(
+                chat_id, _thread_body(text, thread_id), strict_exact_thread=strict_exact_thread)
         except HttpError as exc:
             return SendResult(success=False, error=_exc_text(exc))
 
@@ -1418,9 +1428,12 @@ class GoogleChatAdapter(BasePlatformAdapter):
         self, chat_id: str, path: str, caption: Optional[str], reply_to: Optional[str], kwargs: dict[str, Any],
         mime_hint: Optional[str], override_filename: Optional[str] = None,
     ) -> SendResult:
-        thread_id = self._resolve_thread_id(reply_to, kwargs.get("metadata"), chat_id=chat_id)
+        metadata = kwargs.get("metadata")
+        strict_exact_thread = bool(isinstance(metadata, dict) and metadata.get("strict_exact_thread"))
+        thread_id = self._resolve_thread_id(reply_to, metadata, chat_id=chat_id)
         return await self._send_file(
-            chat_id, path, caption, mime_hint=mime_hint, thread_id=thread_id, override_filename=override_filename)
+            chat_id, path, caption, mime_hint=mime_hint, thread_id=thread_id,
+            override_filename=override_filename, strict_exact_thread=strict_exact_thread)
 
     async def send_image_file(self, chat_id: str, image_path: str, caption: Optional[str] = None,
                               reply_to: Optional[str] = None, **kwargs: Any) -> SendResult:
@@ -1517,6 +1530,7 @@ class GoogleChatAdapter(BasePlatformAdapter):
     async def _send_file(
         self, chat_id: str, path: str, caption: Optional[str], mime_hint: Optional[str],
         thread_id: Optional[str] = None, override_filename: Optional[str] = None,
+        *, strict_exact_thread: bool = False,
     ) -> SendResult:
         """Native attachment: user-authed ``media.upload`` then ``messages.create`` with the
         latest inbound sender's token (legacy token as fallback; text notice when neither).
@@ -1528,11 +1542,13 @@ class GoogleChatAdapter(BasePlatformAdapter):
         mime = mime_hint or "application/octet-stream"
         chat_api, identity = await self._acquire_user_chat_api(self._last_sender_by_chat.get(chat_id))
         if chat_api is None:
-            return await self._post_attachment_fallback(chat_id, path, filename, caption, thread_id)
-        try:
-            await self._consume_typing_card_with_text(chat_id, caption or " ")
-        except Exception as exc:
-            logger.debug("[GoogleChat] _send_file pre-patch typing-card failed", exc_info=not _proxy_error(exc))
+            return await self._post_attachment_fallback(
+                chat_id, path, filename, caption, thread_id, strict_exact_thread=strict_exact_thread)
+        if not strict_exact_thread:
+            try:
+                await self._consume_typing_card_with_text(chat_id, caption or " ")
+            except Exception as exc:
+                logger.debug("[GoogleChat] _send_file pre-patch typing-card failed", exc_info=not _proxy_error(exc))
 
         try:
             upload_resp = await asyncio.to_thread(lambda: chat_api.media().upload(
@@ -1546,7 +1562,8 @@ class GoogleChatAdapter(BasePlatformAdapter):
                     "[GoogleChat] media.upload auth failure for identity=%s (token revoked or scope missing) — falling "
                     "back to text notice. Status=%s", identity, status)
                 self._invalidate_user_creds(identity)
-                return await self._post_attachment_fallback(chat_id, path, filename, caption, thread_id)
+                return await self._post_attachment_fallback(
+                    chat_id, path, filename, caption, thread_id, strict_exact_thread=strict_exact_thread)
             return SendResult(success=False, error=_exc_text(exc))
         attachment_ref = upload_resp.get("attachmentDataRef")
         if not attachment_ref:
@@ -1555,7 +1572,7 @@ class GoogleChatAdapter(BasePlatformAdapter):
         body.update({k: v for k, v in (("text", caption), ("thread", {"name": thread_id} if thread_id else None)) if v})
         # The attachmentDataRef is bound to the uploading principal, so this create
         # also needs user auth.
-        create_kwargs = _create_kwargs(chat_id, body)
+        create_kwargs = _create_kwargs(chat_id, body, strict_exact_thread=strict_exact_thread)
         try:
             resp = await asyncio.to_thread(lambda: chat_api.spaces().messages().create(**create_kwargs).execute())
             self._track_outbound_thread(chat_id, resp)
@@ -1564,7 +1581,7 @@ class GoogleChatAdapter(BasePlatformAdapter):
             return SendResult(success=False, error=_exc_text(exc))
 
     async def _post_attachment_fallback(self, chat_id: str, path: str, filename: str, caption: Optional[str],
-                                        thread_id: Optional[str]) -> SendResult:
+                                        thread_id: Optional[str], *, strict_exact_thread: bool = False) -> SendResult:
         """Post the ``/setup-files`` notice (plus host path) when native delivery is
         unavailable. Always returns ``success=False``."""
         notice = "\n".join([
@@ -1576,7 +1593,8 @@ class GoogleChatAdapter(BasePlatformAdapter):
         body = self.warning_text(f"{caption}\n{notice}" if caption else notice, caption or "")
         try:
             if body:
-                await self._create_message(chat_id, _thread_body(body, thread_id))
+                await self._create_message(
+                    chat_id, _thread_body(body, thread_id), strict_exact_thread=strict_exact_thread)
         except Exception as exc:
             logger.debug("[GoogleChat] attachment fallback notice send failed", exc_info=not _proxy_error(exc))
         return SendResult(

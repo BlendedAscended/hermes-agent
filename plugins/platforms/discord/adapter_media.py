@@ -166,6 +166,8 @@ class DiscordMediaMixin:
         channel = await self._resolve_channel(_prompt_target_id(chat_id, metadata))
         if not channel:
             return SendResult(success=False, error=f"Channel {chat_id} not found")
+        if refused := self._refuse_forum_creation_if_strict(chat_id, channel, metadata):
+            return refused
         filename = file_name or os.path.basename(file_path)
         rejected = await self._reject_oversized_upload(channel, file_path, filename, caption=caption)
         if rejected is not None:
@@ -222,6 +224,8 @@ class DiscordMediaMixin:
             if not channel:
                 logger.warning("[%s] Channel %s not found for multi-image send", self.name, chat_id)
                 return SendResult(success=False, error=f"Channel {chat_id} not found")
+            if refused := self._refuse_forum_creation_if_strict(chat_id, channel, metadata):
+                return refused
         except Exception as e:
             logger.warning("[%s] Failed to resolve channel for multi-image send: %s", self.name, e)
             return await super().send_multiple_images(chat_id, images, metadata, human_delay)
@@ -367,6 +371,8 @@ class DiscordMediaMixin:
             channel = await self._resolve_channel(_prompt_target_id(chat_id, metadata))
             if not channel:
                 return SendResult(success=False, error=f"Channel {chat_id} not found")
+            if refused := self._refuse_forum_creation_if_strict(chat_id, channel, metadata):
+                return refused
             if not os.path.exists(audio_path):
                 return SendResult(success=False, error=f"Audio file not found: {audio_path}")
             filename = os.path.basename(audio_path)
@@ -492,6 +498,8 @@ class DiscordMediaMixin:
             channel = await self._resolve_channel(_prompt_target_id(chat_id, metadata))
             if not channel:
                 return SendResult(success=False, error=f"Channel {chat_id} not found")
+            if refused := self._refuse_forum_creation_if_strict(chat_id, channel, metadata):
+                return refused
             from gateway.platforms.base import resolve_proxy_url, proxy_kwargs_for_aiohttp
             _sess_kw, _req_kw = proxy_kwargs_for_aiohttp(resolve_proxy_url(platform_env_var="DISCORD_PROXY"))
             async with aiohttp.ClientSession(**_sess_kw) as session:

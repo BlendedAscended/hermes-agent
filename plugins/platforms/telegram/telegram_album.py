@@ -36,6 +36,8 @@ def reply_lost(error: Exception) -> bool:
 
 def _stale_topic(adapter: Any, error: Exception, metadata: Optional[dict]) -> bool:
     """A forum topic Telegram no longer knows; Hermes DM-topic lanes keep their own anchor retry."""
+    if (metadata or {}).get("strict_exact_thread"):
+        return False
     return (adapter._is_bad_request_error(error) and adapter._is_thread_not_found_error(error)
             and adapter._metadata_thread_id(metadata) is not None and not adapter._dm_topic_fallback(metadata))
 

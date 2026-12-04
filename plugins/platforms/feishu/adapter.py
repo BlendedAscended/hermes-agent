@@ -3567,7 +3567,7 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
                     message_response = await self._feishu_send_with_retry(
                         chat_id=chat_id, msg_type="audio", payload=payload, reply_to=thread_msg_id, metadata=metadata,
                     )
-                if not self._response_succeeded(message_response):
+                if not self._response_succeeded(message_response) and not (metadata or {}).get("strict_exact_thread"):
                     logger.warning("[Feishu] Audio send failed in thread, retrying with chat_id")
                     message_response = await self._feishu_send_with_retry(
                         chat_id=chat_id, msg_type="audio", payload=payload, reply_to=None, metadata=None,
