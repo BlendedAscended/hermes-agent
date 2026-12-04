@@ -227,6 +227,8 @@ def _load_review_credentials_cfg() -> Optional[dict[str, Any]]:
         cfg["provider"] = ""
     if not (cfg["provider"] or cfg["model"] or cfg["base_url"]):
         return None
+    if "fallback_floor" in review:
+        cfg["fallback_floor"] = review["fallback_floor"]
     return cfg
 
 
@@ -242,6 +244,11 @@ def start_review(parent_agent, messages: list[dict[str, Any]], user_prompt: str 
     goal, context = build_review_task(snapshot, user_prompt, collect_parent_loaded_skills(parent_agent, messages))
     credentials_cfg = _load_review_credentials_cfg()
     credentials_cfg, jev_pick = _apply_jev_review_model(credentials_cfg, goal, context)
+    if credentials_cfg is not None:
+        # A reviewer is a verifier: silently answering on the fleet floor could put it in the worker's
+        # model family (G14) or below the review bar, so a pinned review fails loudly unless
+        # auxiliary.review.fallback_floor turns the floor on (ADR-309 D6).
+        credentials_cfg.setdefault("fallback_floor", False)
 
     from tools.delegate_tool import delegate_task
     raw = delegate_task(goal=goal, context=context, background=True, parent_agent=parent_agent, credentials_cfg=credentials_cfg)

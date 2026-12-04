@@ -107,6 +107,19 @@ def _route_report(child: Any) -> Optional[dict[str, Any]]:
             "service_tier": service_tier_word(_tier_in_effect(child)),
             **({"fallback_activated": True} if getattr(child, "_fallback_activated", False) is True else {})}
 
+def _fallback_report(child: Any) -> Optional[dict[str, Any]]:
+    """The fallback that answered for this child, or None when it ran on its own route. Every child
+    can now reach the fleet floor (ADR-309 D6), so the parent must see the model that actually
+    answered: a route switch is never silent."""
+    if getattr(child, "_fallback_activated", False) is not True:
+        return None
+    primary = getattr(child, "_primary_runtime", None)
+    primary = primary if isinstance(primary, dict) else {}
+    return {"requested_model": _str_or_none(primary.get("model")),
+            "used_model": _str_or_none(getattr(child, "model", None)),
+            "used_provider": _str_or_none(getattr(child, "provider", None))}
+
+
 def _fabricated_entry(idx: int, status: str, error: str, child: Any, duration: float = 0) -> dict[str, Any]:
     """Result entry for a child that raised, never finished, or was abandoned."""
     entry = {
@@ -116,6 +129,9 @@ def _fabricated_entry(idx: int, status: str, error: str, child: Any, duration: f
     route = _route_report(child)
     if route is not None:
         entry["route"] = route
+    fallback = _fallback_report(child)
+    if fallback is not None:
+        entry["fallback"] = fallback
     return entry
 
 def _append_missed_steer(entry: dict[str, Any], late_steer: Optional[str]) -> None:
@@ -711,6 +727,9 @@ def _build_result_entry(
     _route = _route_report(child)
     if _route is not None:
         entry["route"] = _route
+    _fallback = _fallback_report(child)
+    if _fallback is not None:
+        entry["fallback"] = _fallback
     if status == "failed":
         entry["error"] = result.get("error", "Subagent did not produce a response.")
         # Classified reason from the child loop (e.g. "rate_limit", "billing")

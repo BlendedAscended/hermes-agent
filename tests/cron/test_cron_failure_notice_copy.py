@@ -15,7 +15,8 @@ _HTTP_LEAD = re.compile(r"failed: (HTTP|Error code:|provider )")
 
 
 def _no_chain(monkeypatch):
-    monkeypatch.setattr(scheduler, "load_config", dict)
+    # No chain and the fleet floor off (ADR-309 D6), so no backup provider exists at all.
+    monkeypatch.setattr(scheduler, "load_config", lambda: {"cron": {"fallback_floor": False}})
     monkeypatch.setattr(scheduler, "get_fallback_chain", lambda cfg: [])
 
 

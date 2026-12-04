@@ -38,7 +38,9 @@ def test_inactivity_timeout_is_not_reported_as_provider_timeout():
 
 
 def test_genuine_provider_timeout_with_no_fallback_configured(monkeypatch):
-    monkeypatch.setattr(scheduler, "load_config", lambda: {"fallback_providers": []})
+    # No chain AND the fleet floor off (ADR-309 D6); with the floor on there is always a backup.
+    monkeypatch.setattr(scheduler, "load_config",
+                        lambda: {"fallback_providers": [], "cron": {"fallback_floor": False}})
     monkeypatch.setattr(scheduler, "get_fallback_chain", lambda cfg: [])
     job = {"name": "CI Autofix Poller", "id": "f7fe78574bda"}
     error = "Request timed out."
