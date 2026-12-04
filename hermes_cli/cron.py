@@ -802,11 +802,36 @@ _JOB_DETAIL_LINES = (
     ("interpreter", "  Python: {}"))
 
 
+def _fallback_arg(entries: Optional[list[str]], mode: Optional[str]) -> Any:
+    """``--fallback P:M`` (repeatable) -> list of route dicts; ``--no-fallback`` -> ``[]`` (opt out);
+    ``--clear-fallback`` -> ``""`` (remove the job's chain); none given -> None (leave as is)."""
+    if mode == "off":
+        return []
+    if mode == "clear":
+        return ""
+    if not entries:
+        return None
+    routes = []
+    for raw in entries:
+        # Split on the first colon only: provider ids never contain one, model ids may (":free").
+        provider, _, model = str(raw).partition(":")
+        if not provider.strip() or not model.strip():
+            raise ValueError(f"--fallback expects PROVIDER:MODEL, got {raw!r}")
+        routes.append({"provider": provider.strip(), "model": model.strip()})
+    return routes
+
+
 def _print_job_details(job_data: dict[str, Any]) -> None:
     """Print the optional Script/Monitor/Mode/Continuity/Workdir lines of a job record."""
     for key, template in _JOB_DETAIL_LINES:
         if job_data.get(key):
             print(template.format(job_data[key]))
+    chain = job_data.get("fallback_providers")
+    if chain == []:
+        print("  Fallback: off (no chain, no fleet floor)")
+    elif chain:
+        print("  Fallback: " + ", ".join(f"{e['provider']}/{e['model']}" for e in chain)
+              + ", then the fleet floor")
 
 
 def cron_create(args):
@@ -861,10 +886,17 @@ def cron_edit(args):
     elif add_skills or remove_skills:
         final_skills = [skill for skill in existing_skills if skill not in remove_skills]
         final_skills += [skill for skill in add_skills if skill not in final_skills]
+    try:
+        fallback = _fallback_arg(getattr(args, "fallback", None), getattr(args, "fallback_mode", None))
+    except ValueError as exc:
+        print(color(str(exc), Colors.RED))
+        return 1
     result = _cron_api(action="update", job_id=args.job_id,
                        schedule=getattr(args, "schedule", None),
                        prompt=getattr(args, "prompt", None), skills=final_skills,
-                       no_agent=getattr(args, "no_agent", None), **_job_api_kwargs(args))
+                       no_agent=getattr(args, "no_agent", None),
+                       **({"fallback_providers": fallback} if fallback is not None else {}),
+                       **_job_api_kwargs(args))
     if not result.get("success"):
         print(color(f"Failed to update job: {result.get('error', 'unknown error')}", Colors.RED))
         return 1

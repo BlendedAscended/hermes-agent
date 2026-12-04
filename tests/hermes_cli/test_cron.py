@@ -699,3 +699,47 @@ class TestSlashCronRunSkipped:
         out = capsys.readouterr().out
         assert "Job is paused/disabled; resume it before running." in out
         assert "Triggered" not in out and "next scheduler tick" not in out
+
+
+class TestCronEditFallbackChain:
+    """`hermes cron edit --fallback/--no-fallback/--clear-fallback` writes the per job chain the
+    scheduler walks before the fleet floor (ADR-309 D6.3)."""
+
+    @staticmethod
+    def _edit(*argv):
+        parser = argparse.ArgumentParser(prog="hermes")
+        subparsers = parser.add_subparsers(dest="command")
+        build_cron_parser(subparsers, cmd_cron=cron_command)
+        return cron_command(parser.parse_args(["cron", "edit", *argv]))
+
+    def test_fallback_sets_the_chain_the_scheduler_walks(self, tmp_cron_dir, capsys):
+        from cron.scheduler import _job_fallback_chain
+
+        job = create_job(prompt="Report", schedule="every 1h", model="gpt-6-luna", provider="openai-codex")
+        assert self._edit(job["id"], "--fallback", "deepseek:deepseek-v4-pro") == 0
+        stored = get_job(job["id"])
+        assert stored["fallback_providers"] == [{"provider": "deepseek", "model": "deepseek-v4-pro"}]
+        assert "Fallback: deepseek/deepseek-v4-pro, then the fleet floor" in capsys.readouterr().out
+        chain = _job_fallback_chain(stored, {})
+        assert [(e["provider"], e["model"]) for e in chain] == [
+            ("deepseek", "deepseek-v4-pro"), ("deepseek", "deepseek-flash")]
+
+    def test_no_fallback_opts_out_and_clear_restores_the_default(self, tmp_cron_dir, capsys):
+        from cron.scheduler import _job_fallback_chain
+
+        job = create_job(prompt="Report", schedule="every 1h", model="gpt-6-luna", provider="openai-codex")
+        assert self._edit(job["id"], "--no-fallback") == 0
+        assert get_job(job["id"])["fallback_providers"] == []
+        assert "Fallback: off" in capsys.readouterr().out
+        assert _job_fallback_chain(get_job(job["id"]), {}) is None
+
+        assert self._edit(job["id"], "--clear-fallback") == 0
+        assert get_job(job["id"]).get("fallback_providers") is None
+        assert [(e["provider"], e["model"]) for e in _job_fallback_chain(get_job(job["id"]), {})] == [
+            ("deepseek", "deepseek-flash")]
+
+    def test_malformed_route_is_refused_and_changes_nothing(self, tmp_cron_dir, capsys):
+        job = create_job(prompt="Report", schedule="every 1h")
+        assert self._edit(job["id"], "--fallback", "deepseek-v4-pro") == 1
+        assert "PROVIDER:MODEL" in capsys.readouterr().out
+        assert "fallback_providers" not in get_job(job["id"])

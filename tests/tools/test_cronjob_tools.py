@@ -462,6 +462,34 @@ class TestAgentCannotSetModelPin:
         assert stored["provider"] == "anthropic"
         assert stored["name"] == "renamed"
 
+    def test_agent_cannot_set_a_fallback_chain(self):
+        """A fallback chain points unattended spend at other models, so it is user-owned like the
+        pin (ADR-309 D6): absent from the schema and dropped by the handler."""
+        from cron.jobs import get_job
+        from tools.cronjob_tools import CRONJOB_SCHEMA
+        from tools.registry import registry
+
+        assert "fallback_providers" not in CRONJOB_SCHEMA["parameters"]["properties"]
+        created = json.loads(cronjob(action="create", prompt="Check", schedule="every 1h"))
+        json.loads(registry.dispatch("cronjob_manage", {
+            "action": "update", "job_id": created["job_id"], "name": "renamed",
+            "fallback_providers": [{"provider": "anthropic", "model": "claude-opus-5-5"}]}))
+        assert "fallback_providers" not in get_job(created["job_id"])
+
+    def test_direct_caller_sets_validates_and_clears_a_chain(self):
+        from cron.jobs import get_job
+
+        job_id = json.loads(cronjob(action="create", prompt="Check", schedule="every 1h"))["job_id"]
+        route = [{"provider": "deepseek", "model": "deepseek-v4-pro"}]
+        assert json.loads(cronjob(action="update", job_id=job_id, fallback_providers=route))["success"]
+        assert get_job(job_id)["fallback_providers"] == route
+        bad = json.loads(cronjob(action="update", job_id=job_id,
+                                 fallback_providers=[{"provider": "deepseek", "model": " "}]))
+        assert bad["success"] is False
+        assert get_job(job_id)["fallback_providers"] == route
+        assert json.loads(cronjob(action="update", job_id=job_id, fallback_providers=""))["success"]
+        assert get_job(job_id).get("fallback_providers") is None
+
 
 class TestRegisteredHandlerForwardsAttachToSession:
     """#84802 — schema + cronjob() already accept attach_to_session, but the

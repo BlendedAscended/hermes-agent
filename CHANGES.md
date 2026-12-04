@@ -1,3 +1,11 @@
+## 2026-12-04 02:16 (UTC) — hermes cron edit can set, clear or opt out of a job's own fallback chain (ADR-309 D6.3)
+
+**Changes:**
+- `hermes_cli/subcommands/cron.py`, `hermes_cli/cron.py`: `cron edit --fallback PROVIDER:MODEL` (repeatable), `--no-fallback` (stores [], no floor), `--clear-fallback` (inherit the default); the job view prints the chain.
+- `tools/cronjob_tools.py`: cronjob() accepts a validated `fallback_providers`; user owned like the model pin (not in the agent schema, not forwarded by the agent handler).
+- `cron/job_args.py`: the formatted job shows `fallback_providers`, including an opt out.
+- Tests: 113 passed in the three touched test files, mutation checked. tests/cron plus cron CLI and tool files: 41 failures, all present on base 162ff6a.
+
 ## 2026-12-04 01:36 (UTC) — Cron jobs honor their own fallback chain and end at the deepseek-flash floor (ADR-309 D6.3)
 
 **Changes:**
