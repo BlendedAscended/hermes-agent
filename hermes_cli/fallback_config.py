@@ -178,3 +178,37 @@ def scoped_fallback_chain(
         logger.warning("%s fallback_providers has no usable routes; using the %s default",
                        owner, "pinned" if pinned else "inherited")
     return normalized or default
+
+
+# Fleet rule (ADR-309 D6): every unattended ladder ends at this route, so a run that hits a 429,
+# quota, outage or dead credential finishes on the floor instead of failing. Each route owner's
+# config section (``cron``, ``delegation``) may set ``fallback_floor`` to another provider/model
+# mapping, or ``false`` to turn the floor off.
+DEFAULT_FLEET_FLOOR = {"provider": "deepseek", "model": "deepseek-flash"}
+
+
+def fleet_floor(section: Any) -> dict[str, Any] | None:
+    """The floor route for an owner's config *section* (``true`` or absent = the default floor, a
+    provider/model mapping = that route), or None when it is turned off (``false``)."""
+    floor = section.get("fallback_floor", DEFAULT_FLEET_FLOOR) if isinstance(section, dict) else DEFAULT_FLEET_FLOOR
+    if floor is True:
+        floor = DEFAULT_FLEET_FLOOR
+    entries = get_fallback_chain({"fallback_providers": floor}) if floor else []
+    return entries[0] if entries else None
+
+
+def with_fleet_floor(chain: list[dict[str, Any]] | None, section: Any,
+                     primaries: list[dict[str, Any]] | None = None) -> list[dict[str, Any]] | None:
+    """*chain* plus the floor as its last rung. Skipped when the floor is off or is one of the run's
+    own *primaries* (provider+model; a retry of the same route is not a fallback); a floor already
+    in the chain is not repeated."""
+    floor = fleet_floor(section)
+    if floor is None:
+        return list(chain) if chain else None
+
+    def route(entry: dict[str, Any]) -> tuple[str, str]:
+        return _entry_identity(entry)[:2]
+
+    if any(route(p) == route(floor) for p in primaries or [] if isinstance(p, dict) and p.get("model")):
+        return list(chain) if chain else None
+    return get_fallback_chain({"fallback_providers": list(chain or []) + [floor]})

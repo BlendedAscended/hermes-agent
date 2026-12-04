@@ -1953,10 +1953,10 @@ class TestFallbackModelInheritance(unittest.TestCase):
             )
 
         _, kwargs = MockAgent.call_args
-        self.assertEqual(kwargs["fallback_model"], [fallback_entry])
+        self.assertEqual(kwargs["fallback_model"], [fallback_entry, {"provider": "deepseek", "model": "deepseek-flash"}])
 
-    def test_child_gets_no_fallback_when_parent_chain_empty(self):
-        """When parent._fallback_chain is empty, fallback_model is None."""
+    def test_child_gets_only_the_floor_when_parent_chain_empty(self):
+        """When parent._fallback_chain is empty, the child still ends at the fleet floor (ADR-309 D6)."""
         parent = _make_mock_parent(depth=0)
         parent._fallback_chain = []
 
@@ -1977,11 +1977,11 @@ class TestFallbackModelInheritance(unittest.TestCase):
             )
 
         _, kwargs = MockAgent.call_args
-        self.assertIsNone(kwargs["fallback_model"])
+        self.assertEqual(kwargs["fallback_model"], [{"provider": "deepseek", "model": "deepseek-flash"}])
 
     def test_pinned_provider_disables_parent_fallback_chain(self):
         """An explicit delegation.provider pin must NOT inherit the parent
-        fallback chain — a mid-run failure on the pin would otherwise silently
+        fallback chain (it keeps only the fleet floor, ADR-309 D6) — a mid-run failure on the pin would otherwise silently
         reroute the quiet-mode child onto parent fallback models (#80450)."""
         parent = _make_mock_parent(depth=0)
         parent._fallback_chain = [
@@ -2005,7 +2005,7 @@ class TestFallbackModelInheritance(unittest.TestCase):
             )
 
         _, kwargs = MockAgent.call_args
-        self.assertIsNone(kwargs["fallback_model"])
+        self.assertEqual(kwargs["fallback_model"], [{"provider": "deepseek", "model": "deepseek-flash"}])
 
     def test_pinned_acp_command_missing_raises(self):
         """A pinned delegation command absent from PATH must refuse the spawn

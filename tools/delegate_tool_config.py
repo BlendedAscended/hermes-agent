@@ -8,7 +8,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any, Dict, Iterator, List, NamedTuple, Optional
 from utils import base_url_hostname, is_truthy_value
-from hermes_cli.fallback_config import scoped_fallback_chain
+from hermes_cli.fallback_config import scoped_fallback_chain, with_fleet_floor
 
 logger = logging.getLogger("tools.delegate_tool")  # log-record parity with the origin module
 
@@ -553,19 +553,24 @@ _ROUTING_FILTER_DEFAULTS = (
 _NOUS_PROVIDERS = frozenset({"nous", "nous-portal", "nousresearch"})
 
 
-def _resolve_child_fallback_chain(parent_agent, routing_cfg: Any, pinned: bool) -> Optional[list[dict[str, Any]]]:
+def _resolve_child_fallback_chain(parent_agent, routing_cfg: Any, pinned: bool, *,
+                                  primaries: Optional[list[dict[str, Any]]] = None) -> Optional[list[dict[str, Any]]]:
     """Fallback chain for a child, owned by the same config block as its route.
 
     Pinned children (provider, endpoint or model override) never borrow the parent chain;
-    unpinned children inherit it when ``fallback_providers`` is absent/null. An explicit ``[]``
-    disables fallback either way. Malformed entries are dropped by the canonical normalizer.
-    Same pin rule as a cron job (``cron/scheduler.py::_job_fallback_chain``), which also appends the
-    fleet floor; children do not get the floor yet.
+    unpinned children inherit it when ``fallback_providers`` is absent/null. Malformed entries are
+    dropped by the canonical normalizer. Every chain then ends at the fleet floor (ADR-309 D6) read
+    from the same owner block (``delegation.fallback_floor``, or e.g. ``auxiliary.review``'s), unless
+    the floor is one of the child's own *primaries*. An explicit ``[]`` disables fallback, the floor
+    included. Same rule as a cron job (``cron/scheduler.py::_job_fallback_chain``); the child result
+    reports a fallback that fired, so the switch is never silent to the parent.
     """
-    return scoped_fallback_chain(
-        getattr(parent_agent, "_fallback_chain", None),
-        routing_cfg.get("fallback_providers") if isinstance(routing_cfg, dict) else None,
-        pinned=pinned, owner="delegation")
+    declared = routing_cfg.get("fallback_providers") if isinstance(routing_cfg, dict) else None
+    if declared == []:
+        return None
+    chain = scoped_fallback_chain(
+        getattr(parent_agent, "_fallback_chain", None), declared, pinned=pinned, owner="delegation")
+    return with_fleet_floor(chain, routing_cfg, primaries)
 
 
 class ResolvedReasoning(NamedTuple):
@@ -679,7 +684,9 @@ def _resolve_child_runtime(
         # model never borrows the parent's chain; an explicitly declared child chain still remains available.
         "fallback_model": _resolve_child_fallback_chain(
             parent_agent, delegation_cfg if routing_cfg is None else routing_cfg,
-            pinned=bool(override_provider or override_base_url or model)),
+            pinned=bool(override_provider or override_base_url or model),
+            primaries=[{"provider": p, "model": effective_model}
+                       for p in {effective_provider, effective_requested_provider} if p]),
         "openrouter_min_coding_score": getattr(parent_agent, "openrouter_min_coding_score", None),
         # Routing filters reset to their defaults under a pinned provider (see _ROUTING_FILTER_DEFAULTS).
         **{a: d if override_provider else getattr(parent_agent, a, d) for a, d in _ROUTING_FILTER_DEFAULTS},

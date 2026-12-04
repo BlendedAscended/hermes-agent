@@ -202,7 +202,8 @@ def test_a_backend_route_without_its_own_chain_inherits_delegation_fallback_prov
                                           _load_config(), _parent())
         assert err is None
         inherited, disabled = (_resolve_child_fallback_chain(_parent(), r.routing_cfg, pinned=True) for r in routes)
-        assert [(e["provider"], e["model"]) for e in inherited] == [("openrouter", "backup-model")]
+        assert [(e["provider"], e["model"]) for e in inherited] == [("openrouter", "backup-model"),
+                                                                    ("deepseek", "deepseek-flash")]
         assert disabled is None
     finally:
         manager.unload()

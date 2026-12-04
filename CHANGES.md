@@ -1,3 +1,13 @@
+## 2026-12-04 02:54 (UTC) — Delegated child agents end at the fleet floor and report the model that answered (ADR-309 D6.2)
+
+**Changes:**
+- `hermes_cli/fallback_config.py`: shared `DEFAULT_FLEET_FLOOR`, `fleet_floor()`, `with_fleet_floor()`; `fallback_floor` in the route owner's section (true/absent = default, mapping = that route, false = off).
+- `tools/delegate_tool_config.py`: children get the floor; a pin still never borrows the parent chain (#80450); `fallback_providers: []` still disables everything.
+- `tools/delegate_tool_child_run.py`: a child whose fallback fired reports `fallback {requested_model, used_model, used_provider}`.
+- `agent/review_engine.py`: pinned /review defaults to `fallback_floor: false` (verifier integrity, G14); `auxiliary.review.fallback_floor: true` opts in.
+- `cron/scheduler.py`: uses the shared helper, behavior unchanged.
+- Behavior change: profiles that pin delegation to openai-codex/gpt-6-luna now finish children on deepseek-flash when Codex is limited, instead of failing.
+
 ## 2026-12-04 02:16 (UTC) — hermes cron edit can set, clear or opt out of a job's own fallback chain (ADR-309 D6.3)
 
 **Changes:**

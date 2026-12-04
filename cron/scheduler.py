@@ -47,7 +47,7 @@ from hermes_cli._subprocess_compat import windows_hide_flags
 from hermes_cli.config import (
     load_config, load_config_readonly)
 from hermes_cli.config_backend import ConfigBackendUnavailable
-from hermes_cli.fallback_config import _entry_identity, get_fallback_chain, scoped_fallback_chain
+from hermes_cli.fallback_config import get_fallback_chain, scoped_fallback_chain, with_fleet_floor
 from hermes_time import now as _hermes_now, safe_strftime
 from agent.interrupt_compat import request_hard_interrupt
 from agent.delegation_context import (
@@ -99,20 +99,6 @@ def _job_route_pinned(job: dict) -> bool:
     return any(isinstance(job.get(k), str) and job[k].strip() for k in ("provider", "model", "base_url"))
 
 
-# Fleet rule (ADR-309 D6): every unattended ladder ends at this route, so a job that hits a 429,
-# quota or outage finishes on the floor instead of failing. ``cron.fallback_floor`` replaces it
-# with another provider/model mapping; ``false`` turns the floor off.
-_DEFAULT_FALLBACK_FLOOR = {"provider": "deepseek", "model": "deepseek-flash"}
-
-
-def _cron_fallback_floor(cfg: Any) -> Optional[dict]:
-    cron_cfg = (cfg.get("cron") or {}) if isinstance(cfg, dict) else {}
-    floor = (cron_cfg.get("fallback_floor", _DEFAULT_FALLBACK_FLOOR)
-             if isinstance(cron_cfg, dict) else _DEFAULT_FALLBACK_FLOOR)
-    entries = get_fallback_chain({"fallback_providers": floor}) if floor else []
-    return entries[0] if entries else None
-
-
 def _job_fallback_chain(job: dict, cfg: Any) -> Optional[list]:
     """The fallback chain this job may walk, at credential resolution AND mid-run (#100437).
 
@@ -122,20 +108,18 @@ def _job_fallback_chain(job: dict, cfg: Any) -> Optional[list]:
     declare its own ``fallback_providers``; unpinned jobs without one inherit the global chain.
     Same-provider credential-pool rotation is not the chain and still applies.
 
-    Every chain then ends at the fleet floor (``_cron_fallback_floor``), pinned or not, unless the
-    floor is already a rung or is the job's own pinned route. ``fallback_providers: []`` on the job
-    opts out entirely, for a route that must never leave its provider (a zone-local PHI route).
+    Every chain then ends at the fleet floor (``with_fleet_floor``, ``cron.fallback_floor``), pinned
+    or not, unless the floor is already a rung or is the job's own pinned route.
+    ``fallback_providers: []`` on the job opts out entirely, for a route that must never leave its
+    provider (a zone-local PHI route).
     """
     declared = job.get("fallback_providers")
     if declared == []:
         return None
     pinned = _job_route_pinned(job)
-    chain = scoped_fallback_chain(get_fallback_chain(cfg), declared, pinned=pinned, owner="cron job") or []
-    floor = _cron_fallback_floor(cfg)
-    if floor is None or (pinned and _entry_identity(job) == _entry_identity(floor)):
-        return chain or None
-    # get_fallback_chain drops the floor when an earlier rung already targets the same route.
-    return get_fallback_chain({"fallback_providers": chain + [floor]})
+    chain = scoped_fallback_chain(get_fallback_chain(cfg), declared, pinned=pinned, owner="cron job")
+    cron_cfg = cfg.get("cron") if isinstance(cfg, dict) else None
+    return with_fleet_floor(chain, cron_cfg, [job] if pinned else None)
 
 
 def _fallback_chain_phrase(job: Optional[dict] = None) -> str:
