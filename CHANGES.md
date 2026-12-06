@@ -1,3 +1,22 @@
+## 2026-12-06 15:30 (UTC) — Gateway startup MCP discovery runs under the discovery GIL budget
+
+**Changes:**
+- `gateway/run.py`: `_discover_gateway_mcp_tools` now wraps its single-profile and
+  per-served-profile discovery in `hermes_cli.mcp_startup._discovery_gil_budget()`, matching
+  the background/desktop entry points. Without it, the bursty CPU of `discover_mcp_tools`
+  (mcp/pydantic imports, schema parsing, tool registration) rode the GIL convoy at the default
+  5 ms switch interval and starved the gateway's event-loop thread — the owner could not answer
+  kanban admissions while a discovery run was in flight (owner-lock deadlock class, card
+  t_17190f44).
+- `tests/gateway/test_gateway_mcp_discovery_gil_budget.py`: asserts discovery runs at the
+  lowered switch interval and restores it.
+- `tests/tools/test_mcp_cross_profile_identical_config_sharing.py`: xfail reproduction of a
+  separate, design-owned defect — identical stdio configs never share across profiles because
+  `_build_safe_env` pins a per-profile `HERMES_HOME` into the identity digest.
+
+**Verification:** direct execution — before: interval 0.005 during discovery; after: 0.0005,
+restored to 0.005.
+
 ## 2026-12-04 02:54 (UTC) — Delegated child agents end at the fleet floor and report the model that answered (ADR-309 D6.2)
 
 **Changes:**

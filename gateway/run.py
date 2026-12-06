@@ -1854,11 +1854,18 @@ async def _discover_gateway_mcp_tools(config: object) -> None:
     once per served profile in its ``_profile_runtime_scope`` (#95518), renewing a startup-watchdog
     progress lease and logging start/end per profile (#160479)."""
     from hermes_startup_watchdog import report_startup_progress
+    from hermes_cli.mcp_startup import _discovery_gil_budget
     from tools.mcp_oauth import suppress_interactive_oauth
     from tools.mcp_tool_common import _core as _mcp_core
     from tools.mcp_tool_discovery import discover_mcp_tools
     loop = asyncio.get_running_loop()
-    with suppress_interactive_oauth():
+    # Discovery's bursty CPU work (``mcp``/pydantic imports, JSON-RPC schema parsing, tool
+    # registration) rides the GIL convoy at the default 5 ms switch interval and starves the
+    # gateway's own event-loop thread — the owner cannot answer kanban admissions while a run
+    # is in flight (#60371 class). The background/desktop discovery entry points already guard
+    # with ``_discovery_gil_budget`` (hermes_cli/mcp_startup.py:205); the gateway's startup
+    # discovery, which runs once per served profile under a multiplexer, did not.
+    with _discovery_gil_budget(), suppress_interactive_oauth():
         if not getattr(config, "multiplex_profiles", False):
             await loop.run_in_executor(None, copy_context().run, discover_mcp_tools)
             return
