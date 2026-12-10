@@ -22,13 +22,16 @@ import json
 import os
 import re
 import sqlite3
+import urllib.parse
 from pathlib import Path
 from typing import Any
 
 from hermes_cli import kanban_task_continuity as kc
 
 # Boards whose sessions this module will not open (N3, G6). The loop that schedules this
-# (W1) owns the positive allowlist; this is the floor under it.
+# (W1) owns the positive allowlist; this is the floor under it. It is matched on the real path
+# of the board file, so a symlink to the board is caught. A copy of the file under another name
+# is not: nothing here can tell a copied PHI board from any other.
 PHI_BOARDS = frozenset({"priorzap-phi"})
 
 # Real boards: the worker session starts 5 to 27 seconds after the claim. Sessions are stamped
@@ -53,10 +56,31 @@ def _strings(value: Any):
             yield from _strings(item)
 
 
+def _clean_url(ref: str) -> str:
+    """Scheme, host and path only. Credentials and tokens ride in userinfo, the query and the fragment.
+
+    This copies references out of a worker's tool calls into a stored, later rendered, observation,
+    so what is kept must not be able to carry a secret the worker happened to type into a URL.
+    A secret that is itself a path segment (a webhook URL) is not detectable here.
+    """
+    try:
+        parts = urllib.parse.urlsplit(ref)
+        host = parts.hostname
+        port = parts.port
+    except ValueError:
+        return ""
+    if not host:
+        return ""
+    netloc = f"[{host}]" if ":" in host else host
+    if port:
+        netloc += f":{port}"
+    return f"{parts.scheme}://{netloc}{parts.path}".rstrip("/")
+
+
 def _normalise(ref: str) -> str:
     ref = ref.rstrip(".,;:'\")]")
     if ref.startswith("http"):
-        return ref.rstrip("/")
+        return _clean_url(ref)
     return os.path.normpath(os.path.expanduser(ref))
 
 
@@ -72,7 +96,7 @@ def _refs_in(value: Any) -> list[str]:
 
 def _board_excluded(conn: sqlite3.Connection) -> bool:
     for row in conn.execute("PRAGMA database_list"):
-        parts = Path(row[2] or "").parts
+        parts = Path(os.path.realpath(row[2])).parts if row[2] else ()
         if "boards" in parts and PHI_BOARDS.intersection(parts):
             return True
     return False

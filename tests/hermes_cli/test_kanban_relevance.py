@@ -198,6 +198,35 @@ def test_a_board_on_the_phi_list_is_refused_before_any_read(tmp_path):
     conn.close()
 
 
+def test_a_symlink_to_a_phi_board_is_refused_too(tmp_path):
+    phi = tmp_path / "boards" / "priorzap-phi"
+    phi.mkdir(parents=True)
+    sqlite3.connect(phi / "kanban.db").close()
+    alias = tmp_path / "harmless-name.db"
+    alias.symlink_to(phi / "kanban.db")
+    conn = sqlite3.connect(alias)
+    conn.row_factory = sqlite3.Row
+    with pytest.raises(OutcomeReceiptError, match="PHI fence"):
+        derive_relevance(conn, 1, hermes_home=tmp_path)
+    conn.close()
+
+
+def test_credentials_in_a_url_never_reach_the_stored_observation(board, tmp_path):
+    receipt_id, task_id, _, profile, start = _accepted(board, tmp_path)
+    secret_url = "https://svc-user:hunter2@api.example.com:8443/v1/items/?api_key=SECRET123&x=1#frag-token"
+    db, _ = _state(tmp_path, profile)
+    _session(db, "s1", start + 1, [
+        ("web_fetch", {"url": secret_url}),
+        ("web_fetch", {"url": secret_url, "note": "second look"}),   # reused, so it is relevant
+        ("kanban_show", {"task_id": task_id}),
+    ])
+    assert _derive(board, tmp_path, receipt_id)["status"] == "derived"
+    [observed] = observations(board, receipt_id)
+    assert [item["ref"] for item in observed["payload"]["relevant"]] == ["https://api.example.com:8443/v1/items"]
+    stored = json.dumps(observed)
+    assert not any(leak in stored for leak in ("hunter2", "SECRET123", "frag-token", "svc-user"))
+
+
 def test_an_unreadable_state_db_is_reported_not_raised(board, tmp_path):
     receipt_id, _, _, profile, _ = _accepted(board, tmp_path)
     _, path = _state(tmp_path, profile)
