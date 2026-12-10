@@ -66,6 +66,14 @@ OBSERVATION_SCHEMA_STATEMENTS = (
     """CREATE TRIGGER IF NOT EXISTS task_outcome_observations_no_delete
  BEFORE DELETE ON task_outcome_observations
  BEGIN SELECT RAISE(ABORT, 'task_outcome_observations is append only'); END""",
+    # INSERT OR REPLACE deletes the conflicting row without firing the DELETE trigger
+    # (recursive_triggers is off by default), so a replace would rewrite history. Refuse it.
+    """CREATE TRIGGER IF NOT EXISTS task_outcome_observations_no_replace
+ BEFORE INSERT ON task_outcome_observations
+ WHEN EXISTS (SELECT 1 FROM task_outcome_observations
+              WHERE id = NEW.id OR dedupe_key = NEW.dedupe_key
+                 OR (receipt_id = NEW.receipt_id AND sequence_no = NEW.sequence_no))
+ BEGIN SELECT RAISE(ABORT, 'task_outcome_observations is append only'); END""",
 )
 # Deterministic signals first (R5). "model" is allowed only for the ambiguous remainder
 # and is always labeled, so a reader never mistakes a judgment for a probe.
@@ -73,6 +81,7 @@ OBSERVATION_TYPES = frozenset({"merged", "not_merged", "reverted", "reopened", "
 OBSERVATION_SOURCES = frozenset({"deterministic", "model"})
 RECEIPT_VERSIONS = frozenset({1, 2})
 _SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
+_FULL_SHA_RE = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")  # sha1, or sha256 object format
 
 
 class OutcomeReceiptError(ValueError):
@@ -531,7 +540,47 @@ def observations(conn: sqlite3.Connection, receipt_id: int) -> list[dict]:
 
 def _git(repo: str, *args: str) -> subprocess.CompletedProcess:
     # check=False on purpose: callers read returncode, since ancestry probes use exit 1 as a valid "no".
-    return subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True, timeout=30, check=False)
+    command = ["git", "-C", repo, *args]
+    try:
+        return subprocess.run(command, capture_output=True, text=True, timeout=30, check=False)
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        # One hung or unreadable repo must not abort the other commits' probes, so a failure
+        # to run git is reported like any other failed probe (nonzero, with a reason).
+        return subprocess.CompletedProcess(command, 124, "", f"{type(exc).__name__}: {exc}")
+
+
+def _repo_inside(repo: str, roots) -> str | None:
+    """The real path of ``repo`` when it is, or is a linked worktree of, an approved repo.
+
+    A receipt names its own repo, so the repo is worker controlled. Without this check a
+    worker could point the probe at a throwaway repo it made, where its commit really is an
+    ancestor of "main", and have the probe certify work that never landed (G14).
+
+    Comparing paths is not enough: a worker can create a repo inside an approved directory,
+    or one whose alternates borrow the real objects. So the test is the git common directory,
+    which is shared by every worktree of one repository and cannot be borrowed. Both sides
+    are compared by real path, so symlinks neither grant nor hide approval.
+    """
+    real = os.path.realpath(repo)
+    common = _git(real, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    if common.returncode != 0 or not common.stdout.strip():
+        return None
+    git_dir = os.path.realpath(common.stdout.strip())
+    for root in roots:
+        base = os.path.realpath(str(root))
+        if git_dir in (base, os.path.join(base, ".git")):  # working tree root, or a bare repo
+            return real
+    return None
+
+
+def _repo_key(repo: str) -> str:
+    # A fixed width stand in for the path: a long path would overflow the dedupe_key bound,
+    # and a path containing ":" would make the key ambiguous.
+    return hashlib.sha256(repo.encode()).hexdigest()[:16]
+
+
+def _skipped(probe: str, repo: str, sha: str, reason: str) -> dict:
+    return {"probe": probe, "repo": repo, "sha": sha, "skipped": reason.strip()[:200]}
 
 
 def _receipt_payload(conn: sqlite3.Connection, receipt_id: int):
@@ -541,34 +590,66 @@ def _receipt_payload(conn: sqlite3.Connection, receipt_id: int):
     return row, json.loads(row["payload_json"])["receipt"]
 
 
-def probe_outcome(conn: sqlite3.Connection, receipt_id: int, *, default_branch: str = "main") -> list[dict]:
+def probe_outcome(conn: sqlite3.Connection, receipt_id: int, *, default_branch: str = "main",
+                  allowed_repo_roots=()) -> list[dict]:
     """Deterministic "did it work" signals for one receipt, each recorded once.
 
     merged / not_merged: `git merge-base --is-ancestor` against the default branch, never
     `git log --all` (a commit on some branch is not shipped).
     reverted: a commit on the default branch says "This reverts commit <sha>".
     reopened: the task ran again after its receipt was reconciled.
-    A probe that cannot run (repo gone, unknown sha) records nothing and says why.
+    A probe that cannot run (repo outside the roots, gone, unknown sha, git timed out)
+    records nothing and says why.
+
+    Fails closed: the receipt picks its own repo, so a commit is probed only when that repo
+    is, or is a linked worktree of, a repository named in ``allowed_repo_roots``. The default
+    is none, so nothing is probed until the operator says which repos are trusted. Name the
+    repositories themselves: a directory in which workers can run ``git init`` proves nothing.
+    The branch is the local ref; pass "origin/main" after a fetch to judge against what is
+    actually shipped. A worker that can run git in an approved repo can also move that repo's
+    local branches, so only a fetched remote ref is evidence of shipment (G11). The sha is
+    resolved to its full form first, so two spellings of one commit share one observation.
+
+    Observations are history, not state: a later ``merged`` does not replace an earlier
+    ``not_merged``. A reader takes the highest ``sequence_no`` per kind of fact.
     """
     row, receipt = _receipt_payload(conn, receipt_id)
     results: list[dict] = []
     for commit in receipt.get("commits", []) if receipt.get("version") == 2 else []:
-        repo, sha = commit["repo"], commit["sha"]
+        claimed_repo, claimed_sha = commit["repo"], commit["sha"]
+        if not _SHA_RE.match(claimed_sha):  # acceptance checked this; the probe does not rely on it
+            results.append(_skipped("merge", claimed_repo, claimed_sha, "sha is not hex"))
+            continue
+        repo = _repo_inside(claimed_repo, allowed_repo_roots)
+        if repo is None:
+            results.append(_skipped("merge", claimed_repo, claimed_sha,
+                                    "repo is not an approved repository (allowed_repo_roots)"))
+            continue
+        resolved = _git(repo, "rev-parse", "--verify", "--quiet", f"{claimed_sha}^{{commit}}")
+        sha = resolved.stdout.strip()
+        if resolved.returncode != 0 or not _FULL_SHA_RE.match(sha):
+            results.append(_skipped("merge", repo, claimed_sha,
+                                    resolved.stderr or "sha does not resolve to a commit"))
+            continue
         ancestor = _git(repo, "merge-base", "--is-ancestor", sha, default_branch)
         if ancestor.returncode not in (0, 1):
-            results.append({"probe": "merge", "repo": repo, "sha": sha, "skipped": ancestor.stderr.strip()[:200]})
+            results.append(_skipped("merge", repo, sha, ancestor.stderr))
             continue
         state = "merged" if ancestor.returncode == 0 else "not_merged"
         payload = {"repo": repo, "sha": sha, "branch": default_branch}
-        obs_id, dup = record_observation(conn, receipt_id, state, payload,
-                                         dedupe_key=f"merge:{receipt_id}:{repo}:{sha}:{default_branch}:{state}")
+        obs_id, dup = record_observation(
+            conn, receipt_id, state, payload,
+            dedupe_key=f"merge:{receipt_id}:{_repo_key(repo)}:{sha}:{default_branch}:{state}")
         results.append({"probe": "merge", "event_type": state, "observation_id": obs_id, "duplicate": dup})
-        reverts = _git(repo, "log", default_branch, "--format=%H", "--fixed-strings",
-                       f"--grep=This reverts commit {sha}")
-        for reverting in [line for line in reverts.stdout.split() if line] if reverts.returncode == 0 else []:
-            obs_id, dup = record_observation(conn, receipt_id, "reverted",
-                                             {"repo": repo, "sha": sha, "reverted_by": reverting},
-                                             dedupe_key=f"revert:{receipt_id}:{repo}:{sha}:{reverting}")
+        reverts = _git(repo, "log", default_branch, "--format=%H", "--no-show-signature",
+                       "--fixed-strings", f"--grep=This reverts commit {sha}")
+        if reverts.returncode != 0:
+            results.append(_skipped("revert", repo, sha, reverts.stderr))
+            continue
+        for reverting in [line for line in reverts.stdout.split() if line]:
+            obs_id, dup = record_observation(
+                conn, receipt_id, "reverted", {"repo": repo, "sha": sha, "reverted_by": reverting},
+                dedupe_key=f"revert:{receipt_id}:{_repo_key(repo)}:{sha}:{reverting}")
             results.append({"probe": "revert", "event_type": "reverted", "observation_id": obs_id, "duplicate": dup})
     if row["state"] == "reconciled":
         after = max(int(row["run_id"]), int(row["transition_run_id"] or 0))

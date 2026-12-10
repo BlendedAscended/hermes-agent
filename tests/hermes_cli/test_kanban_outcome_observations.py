@@ -69,9 +69,9 @@ def _receipt(tmp_path, conn, task, run_id, *, version=1, **extra):
     return receipt, handoff
 
 
-def _git_repo(tmp_path):
-    repo = tmp_path / "repo"
-    repo.mkdir()
+def _git_repo(tmp_path, *parts):
+    repo = tmp_path.joinpath(*(parts or ("repo",)))
+    repo.mkdir(parents=True)
     run = lambda *a: subprocess.run(["git", "-C", str(repo), *a], check=True, capture_output=True, text=True)
     run("init", "-q", "-b", "main")
     run("config", "user.email", "t@example.invalid")
@@ -166,14 +166,15 @@ def test_probe_records_not_merged_then_merged_then_reverted_once_each(board, tmp
                                 commits=[{"repo": str(repo), "sha": sha}])
     receipt_id, _ = accept_outcome(board, task_id, run_id, task.claim_lock, receipt, handoff)
 
-    assert [r["event_type"] for r in probe_outcome(board, receipt_id)] == ["not_merged"]
+    probe = lambda: probe_outcome(board, receipt_id, allowed_repo_roots=[repo])
+    assert [r["event_type"] for r in probe()] == ["not_merged"]
     git("merge", "-q", "--ff-only", "feature")
-    assert [r["event_type"] for r in probe_outcome(board, receipt_id)] == ["merged"]
+    assert [r["event_type"] for r in probe()] == ["merged"]
     git("revert", "--no-edit", sha)
-    second = probe_outcome(board, receipt_id)
+    second = probe()
     assert [r["event_type"] for r in second] == ["merged", "reverted"]
     assert second[0]["duplicate"] is True and second[1]["duplicate"] is False
-    assert [r["duplicate"] for r in probe_outcome(board, receipt_id)] == [True, True]
+    assert [r["duplicate"] for r in probe()] == [True, True]
     assert [o["event_type"] for o in observations(board, receipt_id)] == ["not_merged", "merged", "reverted"]
     assert all(o["source"] == "deterministic" for o in observations(board, receipt_id))
 
@@ -183,7 +184,7 @@ def test_probe_skips_a_missing_repo_without_recording(board, tmp_path):
     receipt, handoff = _receipt(tmp_path, board, task, run_id, version=2, worker_session_id="sess-1",
                                 commits=[{"repo": str(tmp_path / "gone"), "sha": "abcdef1"}])
     receipt_id, _ = accept_outcome(board, task_id, run_id, task.claim_lock, receipt, handoff)
-    result = probe_outcome(board, receipt_id)
+    result = probe_outcome(board, receipt_id, allowed_repo_roots=[tmp_path])
     assert result and "skipped" in result[0]
     assert observations(board, receipt_id) == []
 
@@ -199,3 +200,110 @@ def test_reopen_is_observed_when_the_task_runs_again_after_reconcile(board, tmp_
     result = probe_outcome(board, receipt_id)
     assert [r["event_type"] for r in result] == ["reopened"]
     assert probe_outcome(board, receipt_id)[0]["duplicate"] is True
+
+
+# Independent review findings (DeepSeek Flash, different family): each test pins one defect.
+
+def _accepted_v2(board, tmp_path, commits):
+    task_id, task, run_id = _claimed(board)
+    receipt, handoff = _receipt(tmp_path, board, task, run_id, version=2, worker_session_id="sess-1",
+                                commits=commits)
+    return accept_outcome(board, task_id, run_id, task.claim_lock, receipt, handoff)[0]
+
+
+def test_probe_fails_closed_for_a_repo_the_operator_did_not_approve(board, tmp_path):
+    # The claim is true in this repo, which is the point: a worker that builds its own repo can
+    # make "merged" true there, so the probe must not believe a repo the receipt chose.
+    repo, git, sha = _git_repo(tmp_path)
+    git("merge", "-q", "--ff-only", "feature")
+    receipt_id = _accepted_v2(board, tmp_path, [{"repo": str(repo), "sha": sha}])
+    trusted = tmp_path / "trusted"
+    trusted.mkdir()
+    for roots in ((), [trusted]):
+        result = probe_outcome(board, receipt_id, allowed_repo_roots=roots)
+        assert len(result) == 1 and "allowed_repo_roots" in result[0]["skipped"]
+    assert observations(board, receipt_id) == []
+
+
+def test_a_repo_a_worker_made_inside_an_approved_repo_is_still_refused(board, tmp_path):
+    # Approving a path is not enough: the worker can run `git init` anywhere under it. What
+    # counts is whose git directory answers, so the nested repo's own "merged" is not believed.
+    repo, _, _ = _git_repo(tmp_path)
+    nested, nested_git, nested_sha = _git_repo(tmp_path, "repo", "nested")
+    nested_git("merge", "-q", "--ff-only", "feature")
+    receipt_id = _accepted_v2(board, tmp_path, [{"repo": str(nested), "sha": nested_sha}])
+    result = probe_outcome(board, receipt_id, allowed_repo_roots=[repo])
+    assert len(result) == 1 and "allowed_repo_roots" in result[0]["skipped"]
+    assert observations(board, receipt_id) == []
+
+
+def test_a_linked_worktree_of_an_approved_repo_is_probed(board, tmp_path):
+    # The normal case: a worker commits in its own worktree of a trusted repo. Branches and
+    # objects are shared, so the answer is the trusted repo's answer.
+    repo, git, sha = _git_repo(tmp_path)
+    worktree = tmp_path / "worker-wt"
+    git("worktree", "add", "-q", str(worktree), "feature")
+    receipt_id = _accepted_v2(board, tmp_path, [{"repo": str(worktree), "sha": sha}])
+    result = probe_outcome(board, receipt_id, allowed_repo_roots=[repo])
+    assert [r["event_type"] for r in result] == ["not_merged"]
+    assert observations(board, receipt_id)[0]["payload"]["repo"] == str(worktree.resolve())
+
+
+def test_approved_repos_are_compared_by_real_path(board, tmp_path):
+    repo, git, sha = _git_repo(tmp_path)
+    git("merge", "-q", "--ff-only", "feature")
+    alias = tmp_path / "approved-alias"
+    alias.symlink_to(repo)
+    receipt_id = _accepted_v2(board, tmp_path, [{"repo": str(repo), "sha": sha}])
+    result = probe_outcome(board, receipt_id, allowed_repo_roots=[alias])
+    assert [r["event_type"] for r in result] == ["merged"]
+
+
+def test_a_git_timeout_is_reported_and_the_next_commit_is_still_probed(board, tmp_path, monkeypatch):
+    repo, _, sha = _git_repo(tmp_path)
+    receipt_id = _accepted_v2(board, tmp_path, [{"repo": str(repo), "sha": sha},
+                                                {"repo": str(repo), "sha": sha}])
+    real_run = subprocess.run
+
+    def hang_on_merge_base(command, **kwargs):
+        if "merge-base" in command:
+            raise subprocess.TimeoutExpired(command, 30)
+        return real_run(command, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", hang_on_merge_base)
+    result = probe_outcome(board, receipt_id, allowed_repo_roots=[repo])
+    assert len(result) == 2 and all("TimeoutExpired" in r["skipped"] for r in result)
+    assert observations(board, receipt_id) == []
+
+
+def test_a_short_sha_is_recorded_in_full_and_its_revert_is_still_found(board, tmp_path):
+    repo, git, sha = _git_repo(tmp_path)
+    git("merge", "-q", "--ff-only", "feature")
+    git("revert", "--no-edit", sha)
+    receipt_id = _accepted_v2(board, tmp_path, [{"repo": str(repo), "sha": sha[:7]}])
+    result = probe_outcome(board, receipt_id, allowed_repo_roots=[repo])
+    assert [r["event_type"] for r in result] == ["merged", "reverted"]
+    assert {o["payload"]["sha"] for o in observations(board, receipt_id)} == {sha}
+
+
+def test_a_very_long_repo_path_does_not_overflow_the_dedupe_key(board, tmp_path):
+    repo, git, sha = _git_repo(tmp_path, *(["d" * 50] * 7))
+    assert len(str(repo)) > 300
+    git("merge", "-q", "--ff-only", "feature")
+    receipt_id = _accepted_v2(board, tmp_path, [{"repo": str(repo), "sha": sha}])
+    result = probe_outcome(board, receipt_id, allowed_repo_roots=[repo])
+    assert [r["event_type"] for r in result] == ["merged"]
+
+
+def test_insert_or_replace_cannot_rewrite_history(board, tmp_path):
+    task_id, task, run_id = _claimed(board)
+    receipt, handoff = _receipt(tmp_path, board, task, run_id)
+    receipt_id, _ = accept_outcome(board, task_id, run_id, task.claim_lock, receipt, handoff)
+    obs_id, _ = record_observation(board, receipt_id, "probe_passed", {"check": "x"}, dedupe_key="k")
+    with pytest.raises(sqlite3.DatabaseError, match="append only"):
+        board.execute(
+            "INSERT OR REPLACE INTO task_outcome_observations(id,receipt_id,task_id,event_type,sequence_no,"
+            "source,payload_json,dedupe_key,observed_at) VALUES(?,?,?,?,?,?,?,?,?)",
+            (obs_id, receipt_id, task_id, "probe_failed", 1, "deterministic", "{}", "other", 1))
+    board.rollback()
+    assert [o["event_type"] for o in observations(board, receipt_id)] == ["probe_passed"]
