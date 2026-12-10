@@ -1,3 +1,12 @@
+## 2026-12-10 12:29 (UTC) — Kanban outcome observations, receipt v2 and trace derived relevance (W0a, W0b)
+
+**Changes:**
+- `hermes_cli/kanban_task_continuity.py`: new append only `task_outcome_observations` table (triggers block UPDATE, DELETE and INSERT OR REPLACE), receipt version 2 requiring `worker_session_id` (version 1 stays valid and replays byte for byte), `record_observation`, `observations`, and `probe_outcome`, which records merged, not merged, reverted and reopened deterministically. Probes fail closed: a commit is probed only when its repo is, or is a linked worktree of, a repository passed in `allowed_repo_roots`, matched by git common directory.
+- `hermes_cli/kanban_relevance.py` (new): `derive_relevance` reads the worker's own session trace from the run's profile `state.db` (opened read only) and records which paths and URLs were carried forward. The worker session is found as the kanban session that began right after the claim and names the task id in its tool calls. Stored URLs keep scheme, host and path only. The priorzap-phi board is refused.
+- `tests/hermes_cli/test_kanban_outcome_observations.py` (17 tests), `tests/hermes_cli/test_kanban_relevance.py` (15 tests).
+- Not breaking: the observation schema is created on the write path only, because `ensure_schema` also runs on read only connections. Nothing calls the new code yet.
+- Kanban suite fails the same 90 tests as the untouched fork tip. W0a was reviewed by DeepSeek Flash; the approval check fix and all of W0b were reviewed by Claude only, so G14 is not satisfied for them.
+
 ## 2026-12-06 15:30 (UTC) — Gateway startup MCP discovery runs under the discovery GIL budget
 
 **Changes:**
