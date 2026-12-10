@@ -77,7 +77,8 @@ OBSERVATION_SCHEMA_STATEMENTS = (
 )
 # Deterministic signals first (R5). "model" is allowed only for the ambiguous remainder
 # and is always labeled, so a reader never mistakes a judgment for a probe.
-OBSERVATION_TYPES = frozenset({"merged", "not_merged", "reverted", "reopened", "probe_passed", "probe_failed"})
+OBSERVATION_TYPES = frozenset({"merged", "not_merged", "reverted", "reopened", "probe_passed", "probe_failed",
+                               "relevance_derived"})
 OBSERVATION_SOURCES = frozenset({"deterministic", "model"})
 RECEIPT_VERSIONS = frozenset({1, 2})
 _SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
