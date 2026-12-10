@@ -7,6 +7,7 @@ import json
 import os
 import re
 import sqlite3
+import subprocess
 import time
 from pathlib import Path
 from typing import Any
@@ -46,6 +47,33 @@ CREATE TABLE IF NOT EXISTS task_outcome_receipts (
 CREATE INDEX IF NOT EXISTS idx_receipt_pending ON task_outcome_receipts(state, task_id);
 """
 
+# W0a (provenance loop): what happened to the work AFTER its receipt. A receipt is write
+# once (byte identical replay), so later facts cannot go in it. They append here instead,
+# in the same shape as vflow2.0's RunEvent (sequence_no, dedupe_key, trace_id, span_id).
+# Statements kept whole: the triggers contain ';' so this list is never split.
+OBSERVATION_SCHEMA_STATEMENTS = (
+    """CREATE TABLE IF NOT EXISTS task_outcome_observations (
+ id INTEGER PRIMARY KEY AUTOINCREMENT,
+ receipt_id INTEGER NOT NULL REFERENCES task_outcome_receipts(id),
+ task_id TEXT NOT NULL, event_type TEXT NOT NULL, sequence_no INTEGER NOT NULL,
+ source TEXT NOT NULL, payload_json TEXT NOT NULL, dedupe_key TEXT NOT NULL UNIQUE,
+ trace_id TEXT, span_id TEXT, observed_at INTEGER NOT NULL,
+ UNIQUE(receipt_id, sequence_no))""",
+    "CREATE INDEX IF NOT EXISTS idx_observation_receipt ON task_outcome_observations(receipt_id, sequence_no)",
+    """CREATE TRIGGER IF NOT EXISTS task_outcome_observations_no_update
+ BEFORE UPDATE ON task_outcome_observations
+ BEGIN SELECT RAISE(ABORT, 'task_outcome_observations is append only'); END""",
+    """CREATE TRIGGER IF NOT EXISTS task_outcome_observations_no_delete
+ BEFORE DELETE ON task_outcome_observations
+ BEGIN SELECT RAISE(ABORT, 'task_outcome_observations is append only'); END""",
+)
+# Deterministic signals first (R5). "model" is allowed only for the ambiguous remainder
+# and is always labeled, so a reader never mistakes a judgment for a probe.
+OBSERVATION_TYPES = frozenset({"merged", "not_merged", "reverted", "reopened", "probe_passed", "probe_failed"})
+OBSERVATION_SOURCES = frozenset({"deterministic", "model"})
+RECEIPT_VERSIONS = frozenset({1, 2})
+_SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
+
 
 class OutcomeReceiptError(ValueError):
     """A worker receipt is incomplete, stale, conflicting, or untrusted."""
@@ -67,6 +95,37 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
     for statement in CONTINUITY_SCHEMA_SQL.split(";"):
         if statement.strip():
             conn.execute(statement)
+
+
+def _ensure_observation_schema(conn: sqlite3.Connection) -> None:
+    # Write path only. ensure_schema also runs on read only connections (worker context,
+    # model policy), where creating a table that does not exist yet would fail.
+    for statement in OBSERVATION_SCHEMA_STATEMENTS:
+        conn.execute(statement)
+
+
+def _has_observation_table(conn: sqlite3.Connection) -> bool:
+    return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_outcome_observations'"
+                        ).fetchone() is not None
+
+
+def _validate_receipt_v2(receipt: dict) -> None:
+    """v2 adds who did the work and what it changed; v1 stays valid unchanged.
+
+    worker_session_id ties the receipt to the session trace, so relevance (W0b) is read
+    from what the worker actually did rather than from the worker grading itself (G14).
+    """
+    session_id = receipt.get("worker_session_id")
+    if not isinstance(session_id, str) or not session_id.strip() or len(session_id) > 200:
+        raise OutcomeReceiptError("outcome_receipt version 2 requires a bounded worker_session_id")
+    commits = receipt.get("commits", [])
+    if not isinstance(commits, list):
+        raise OutcomeReceiptError("outcome_receipt commits must be an array")
+    for commit in commits:
+        if (not isinstance(commit, dict) or not isinstance(commit.get("repo"), str)
+                or not Path(commit["repo"]).is_absolute()
+                or not isinstance(commit.get("sha"), str) or not _SHA_RE.match(commit["sha"])):
+            raise OutcomeReceiptError(f"outcome_receipt commit needs an absolute repo and a hex sha: {commit!r}")
 
 
 def task_input_digest(conn: sqlite3.Connection, task_id: str) -> str:
@@ -262,8 +321,10 @@ def accept_outcome(conn: sqlite3.Connection, task_id: str, run_id: int, token: s
                    receipt: dict, handoff: dict) -> tuple[int, bool]:
     """Durably accept verified, task-bound proof before a canonical transition."""
     ensure_schema(conn)
-    if not isinstance(receipt, dict) or receipt.get("version") != 1:
-        raise OutcomeReceiptError("outcome_receipt version 1 is required")
+    if not isinstance(receipt, dict) or receipt.get("version") not in RECEIPT_VERSIONS:
+        raise OutcomeReceiptError("outcome_receipt version 1 or 2 is required")
+    if receipt.get("version") == 2:
+        _validate_receipt_v2(receipt)
     for name, expected in (("task_id", task_id), ("run_id", int(run_id))):
         if receipt.get(name) != expected:
             raise OutcomeReceiptError(f"outcome_receipt {name} does not match this worker")
@@ -409,3 +470,111 @@ def latest_checkpoint(conn: sqlite3.Connection, task_id: str) -> dict | None:
         return payload
     except (TypeError, json.JSONDecodeError):
         return {"integrity_error": "checkpoint JSON malformed"}
+
+
+def record_observation(conn: sqlite3.Connection, receipt_id: int, event_type: str, payload: dict, *,
+                       dedupe_key: str, source: str = "deterministic", trace_id: str | None = None,
+                       span_id: str | None = None) -> tuple[int, bool]:
+    """Append one fact about a receipt's outcome. Returns (id, duplicate).
+
+    The receipt row is never touched, so its stored payload and digest stay byte
+    identical. Replaying the same dedupe_key with the same fact is a no-op; the same
+    key with a different fact is a conflict, never an overwrite.
+    """
+    ensure_schema(conn)
+    if event_type not in OBSERVATION_TYPES:
+        raise OutcomeReceiptError(f"unknown observation type {event_type!r}")
+    if source not in OBSERVATION_SOURCES:
+        raise OutcomeReceiptError(f"unknown observation source {source!r}")
+    if not isinstance(payload, dict):
+        raise OutcomeReceiptError("observation payload must be an object")
+    if not isinstance(dedupe_key, str) or not dedupe_key.strip() or len(dedupe_key) > 300:
+        raise OutcomeReceiptError("a bounded observation dedupe_key is required")
+    raw, _ = _json_digest(payload)
+    with kb.write_txn(conn, allow_nested=True):
+        _ensure_observation_schema(conn)
+        receipt = conn.execute("SELECT id, task_id FROM task_outcome_receipts WHERE id=?",
+                               (int(receipt_id),)).fetchone()
+        if receipt is None:
+            raise OutcomeReceiptError(f"unknown receipt {receipt_id}")
+        existing = conn.execute(
+            "SELECT id, receipt_id, event_type, source, payload_json FROM task_outcome_observations "
+            "WHERE dedupe_key=?", (dedupe_key,)).fetchone()
+        if existing:
+            same = (existing["receipt_id"] == int(receipt_id) and existing["event_type"] == event_type
+                    and existing["source"] == source and existing["payload_json"] == raw)
+            if same:
+                return int(existing["id"]), True
+            raise OutcomeReceiptError("a different observation already owns this dedupe_key")
+        sequence_no = conn.execute(
+            "SELECT COALESCE(MAX(sequence_no), 0) + 1 FROM task_outcome_observations WHERE receipt_id=?",
+            (int(receipt_id),)).fetchone()[0]
+        cur = conn.execute(
+            "INSERT INTO task_outcome_observations(receipt_id,task_id,event_type,sequence_no,source,"
+            "payload_json,dedupe_key,trace_id,span_id,observed_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (int(receipt_id), receipt["task_id"], event_type, int(sequence_no), source, raw,
+             dedupe_key, trace_id, span_id, int(time.time())))
+        kb._append_event(conn, receipt["task_id"], "outcome_observed", {
+            "receipt_id": int(receipt_id), "observation_id": cur.lastrowid,
+            "event_type": event_type, "source": source})
+        return int(cur.lastrowid), False
+
+
+def observations(conn: sqlite3.Connection, receipt_id: int) -> list[dict]:
+    if not _has_observation_table(conn):
+        return []
+    rows = conn.execute(
+        "SELECT * FROM task_outcome_observations WHERE receipt_id=? ORDER BY sequence_no",
+        (int(receipt_id),)).fetchall()
+    return [{**dict(row), "payload": json.loads(row["payload_json"])} for row in rows]
+
+
+def _git(repo: str, *args: str) -> subprocess.CompletedProcess:
+    # check=False on purpose: callers read returncode, since ancestry probes use exit 1 as a valid "no".
+    return subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True, timeout=30, check=False)
+
+
+def _receipt_payload(conn: sqlite3.Connection, receipt_id: int):
+    row = conn.execute("SELECT * FROM task_outcome_receipts WHERE id=?", (int(receipt_id),)).fetchone()
+    if row is None:
+        raise OutcomeReceiptError(f"unknown receipt {receipt_id}")
+    return row, json.loads(row["payload_json"])["receipt"]
+
+
+def probe_outcome(conn: sqlite3.Connection, receipt_id: int, *, default_branch: str = "main") -> list[dict]:
+    """Deterministic "did it work" signals for one receipt, each recorded once.
+
+    merged / not_merged: `git merge-base --is-ancestor` against the default branch, never
+    `git log --all` (a commit on some branch is not shipped).
+    reverted: a commit on the default branch says "This reverts commit <sha>".
+    reopened: the task ran again after its receipt was reconciled.
+    A probe that cannot run (repo gone, unknown sha) records nothing and says why.
+    """
+    row, receipt = _receipt_payload(conn, receipt_id)
+    results: list[dict] = []
+    for commit in receipt.get("commits", []) if receipt.get("version") == 2 else []:
+        repo, sha = commit["repo"], commit["sha"]
+        ancestor = _git(repo, "merge-base", "--is-ancestor", sha, default_branch)
+        if ancestor.returncode not in (0, 1):
+            results.append({"probe": "merge", "repo": repo, "sha": sha, "skipped": ancestor.stderr.strip()[:200]})
+            continue
+        state = "merged" if ancestor.returncode == 0 else "not_merged"
+        payload = {"repo": repo, "sha": sha, "branch": default_branch}
+        obs_id, dup = record_observation(conn, receipt_id, state, payload,
+                                         dedupe_key=f"merge:{receipt_id}:{repo}:{sha}:{default_branch}:{state}")
+        results.append({"probe": "merge", "event_type": state, "observation_id": obs_id, "duplicate": dup})
+        reverts = _git(repo, "log", default_branch, "--format=%H", "--fixed-strings",
+                       f"--grep=This reverts commit {sha}")
+        for reverting in [line for line in reverts.stdout.split() if line] if reverts.returncode == 0 else []:
+            obs_id, dup = record_observation(conn, receipt_id, "reverted",
+                                             {"repo": repo, "sha": sha, "reverted_by": reverting},
+                                             dedupe_key=f"revert:{receipt_id}:{repo}:{sha}:{reverting}")
+            results.append({"probe": "revert", "event_type": "reverted", "observation_id": obs_id, "duplicate": dup})
+    if row["state"] == "reconciled":
+        after = max(int(row["run_id"]), int(row["transition_run_id"] or 0))
+        for run in conn.execute("SELECT id FROM task_runs WHERE task_id=? AND id>? ORDER BY id",
+                                (row["task_id"], after)).fetchall():
+            obs_id, dup = record_observation(conn, receipt_id, "reopened", {"run_id": int(run["id"])},
+                                             dedupe_key=f"reopen:{receipt_id}:{int(run['id'])}")
+            results.append({"probe": "reopen", "event_type": "reopened", "observation_id": obs_id, "duplicate": dup})
+    return results
