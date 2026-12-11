@@ -1,3 +1,10 @@
+## 2026-12-11 04:58 (UTC) — Close three D18 anchor gaps in RSI evidence
+
+**Changes:**
+- Require canonical non-symlink paths for operator-approved repo roots, not only worker supplied paths.
+- Match task sessions across the full run interval instead of an arbitrary 120 second spawn cap, excluding sessions that start after a known run end; drop schemeless URL references instead of emitting malformed output.
+- Add regression coverage for approved-root symlinks, slow worker starts, and schemeless URLs. Hermes focused suites pass 42/42 and pinned Ruff passes.
+
 ## 2026-12-11 04:36 (UTC) — Close D18 v3 audit edge cases
 
 **Changes:**

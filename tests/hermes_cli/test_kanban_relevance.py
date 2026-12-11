@@ -57,6 +57,7 @@ def _accepted(conn, tmp_path, *, version=1, summary="done", **extra):
     handoff = {"summary": summary, "result": None, "metadata": {}, "created_cards": []}
     receipt_id, _ = accept_outcome(conn, task_id, run_id, task.claim_lock, receipt, handoff)
     run = conn.execute("SELECT profile, started_at FROM task_runs WHERE id=?", (run_id,)).fetchone()
+    conn.execute("UPDATE task_runs SET ended_at=? WHERE id=?", (run["started_at"] + 300, run_id))
     return receipt_id, task_id, str(report), run["profile"], int(run["started_at"])
 
 
@@ -262,6 +263,12 @@ def test_url_cleanup_preserves_brackets_for_ipvfuture_hosts():
     assert _clean_url("https://[v1.foo]:80/path/") == "https://[v1.foo]:80/path/"
 
 
+def test_url_cleanup_drops_references_without_a_scheme():
+    from hermes_cli.kanban_relevance import _clean_url
+
+    assert _clean_url("//example.test/path") == ""
+
+
 def test_an_unreadable_state_db_is_reported_not_raised(board, tmp_path):
     receipt_id, _, _, profile, _ = _accepted(board, tmp_path)
     _, path = _state(tmp_path, profile)
@@ -310,3 +317,10 @@ def test_a_later_session_that_names_this_task_as_a_parent_is_not_the_worker(boar
     assert result["status"] == "skipped" and "no kanban session" in result["reason"]
     _session(db, "this-worker", start + 8, [("kanban_show", {"task_id": task_id})])
     assert _derive(board, tmp_path, receipt_id)["session_id"] == "this-worker"
+
+
+def test_a_slow_worker_starting_after_two_minutes_is_still_found(board, tmp_path):
+    receipt_id, task_id, _, profile, start = _accepted(board, tmp_path)
+    db, _ = _state(tmp_path, profile)
+    _session(db, "slow-worker", start + 180, [("kanban_show", {"task_id": task_id})])
+    assert _derive(board, tmp_path, receipt_id)["session_id"] == "slow-worker"

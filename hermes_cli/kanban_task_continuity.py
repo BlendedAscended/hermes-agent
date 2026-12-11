@@ -562,8 +562,9 @@ def _repo_inside(repo: str, roots) -> str | None:
     root. Compare the worker's top level and common directory with each approved root. The
     common directory is shared by linked worktrees and cannot be borrowed through alternates.
     A matching common directory alone is insufficient: a worker can write a ``.git`` file that
-    points at an approved repository. Accept only the approved root itself or a path Git lists
-    as one of its registered worktrees.
+    points at an approved repository. Approved roots and supplied paths must both be canonical,
+    non-symlink paths. Accept only the approved root itself or a path Git lists as one of its
+    registered worktrees.
     """
     supplied = os.path.abspath(os.path.expanduser(repo))
     real = os.path.realpath(supplied)
@@ -583,7 +584,10 @@ def _repo_inside(repo: str, roots) -> str | None:
         return None
     git_dir = os.path.realpath(common.stdout.strip())
     for root in roots:
-        base = os.path.realpath(str(root))
+        approved_path = os.path.abspath(os.path.expanduser(str(root)))
+        base = os.path.realpath(approved_path)
+        if approved_path != base:
+            continue
         approved = _git(base, "rev-parse", "--path-format=absolute", "--git-common-dir")
         if approved.returncode != 0 or not approved.stdout.strip() or \
                 git_dir != os.path.realpath(approved.stdout.strip()):

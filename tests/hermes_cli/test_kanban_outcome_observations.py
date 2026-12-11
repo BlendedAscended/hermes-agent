@@ -276,14 +276,16 @@ def test_an_unregistered_gitfile_cannot_spoof_an_approved_common_directory(board
     assert observations(board, receipt_id) == []
 
 
-def test_approved_repos_are_compared_by_real_path(board, tmp_path):
-    repo, git, sha = _git_repo(tmp_path)
-    git("merge", "-q", "--ff-only", "feature")
+def test_a_symlinked_approved_root_does_not_grant_repository_approval(board, tmp_path):
+    repo, _, sha = _git_repo(tmp_path)
     alias = tmp_path / "approved-alias"
     alias.symlink_to(repo)
     receipt_id = _accepted_v2(board, tmp_path, [{"repo": str(repo), "sha": sha}])
+
     result = probe_outcome(board, receipt_id, allowed_repo_roots=[alias])
-    assert [r["event_type"] for r in result] == ["merged"]
+
+    assert len(result) == 1 and "allowed_repo_roots" in result[0]["skipped"]
+    assert observations(board, receipt_id) == []
 
 
 def test_symlinked_git_directory_does_not_hide_an_approved_repo(board, tmp_path):

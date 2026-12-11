@@ -36,7 +36,6 @@ PHI_BOARDS = frozenset({"priorzap-phi"})
 
 # Real boards: the worker session starts 5 to 27 seconds after the claim. Both timestamps use
 # the same clock, so a session starting before the claim is a previous worker, not clock skew.
-_SPAWN_WINDOW_SECONDS = 120
 _MAX_RELEVANT = 100
 _MAX_REF_LENGTH = 300
 _PROFILE_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*$")
@@ -68,7 +67,7 @@ def _clean_url(ref: str) -> str:
         port = parts.port
     except ValueError:
         return ""
-    if not host:
+    if not parts.scheme or not host:
         return ""
     authority = parts.netloc.rsplit("@", 1)[-1]
     netloc = f"[{host}]" if authority.startswith("[") or ":" in host else host
@@ -138,17 +137,23 @@ def _tool_calls_name_task(raw_calls: str, task_id: str) -> bool:
     return False
 
 
-def _sessions_naming_task(state: sqlite3.Connection, task_id: str, start: float) -> list[str]:
-    """Kanban sessions that began right after the claim and name the task in their own tool calls.
+def _sessions_naming_task(state: sqlite3.Connection, task_id: str, start: float,
+                          end: float | None = None) -> list[str]:
+    """Kanban sessions in the task run interval that name the task in their own tool calls.
 
     A worker is spawned after its run is claimed, so its session starts at the run's start. A
     session that merely overlaps the run is not enough: on the real board the previous task's
     worker ends just before this run begins and names this task once, late, when it promotes
     its dependent (the first mention sits hundreds of messages in). It started before the claim.
+    When the run has an end time, ignore sessions that started afterward. Do not impose a fixed
+    spawn delay: a valid worker can take longer than expected to start.
     """
-    candidates = state.execute(
-        "SELECT id FROM sessions WHERE source='kanban' AND started_at >= ? AND started_at <= ? "
-        "ORDER BY started_at", (start, start + _SPAWN_WINDOW_SECONDS)).fetchall()
+    query = "SELECT id FROM sessions WHERE source='kanban' AND started_at >= ?"
+    params: tuple[float, ...] = (start,)
+    if end is not None:
+        query += " AND started_at <= ?"
+        params += (end,)
+    candidates = state.execute(query + " ORDER BY started_at", params).fetchall()
     matches = []
     for (session_id,) in candidates:
         calls = state.execute(
@@ -228,7 +233,7 @@ def derive_relevance(conn: sqlite3.Connection, receipt_id: int, *, hermes_home: 
         return _skipped("no state.db for this run's profile", profile=run["profile"])
     try:
         with contextlib.closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)) as state:
-            hits = _sessions_naming_task(state, row["task_id"], run["started_at"])
+            hits = _sessions_naming_task(state, row["task_id"], run["started_at"], run["ended_at"])
             if not hits:
                 return _skipped("no kanban session in this window names the task id")
             if len(hits) > 1:
