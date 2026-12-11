@@ -568,6 +568,8 @@ def _repo_inside(repo: str, roots) -> str | None:
     """
     supplied = os.path.abspath(os.path.expanduser(repo))
     real = os.path.realpath(supplied)
+    if supplied != real:
+        return None
     top_level = _git(real, "rev-parse", "--show-toplevel")
     if top_level.returncode == 0 and top_level.stdout.strip():
         worker_root = os.path.realpath(top_level.stdout.strip())

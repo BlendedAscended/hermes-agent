@@ -288,6 +288,19 @@ def test_a_symlinked_approved_root_does_not_grant_repository_approval(board, tmp
     assert observations(board, receipt_id) == []
 
 
+def test_a_symlink_alias_of_an_approved_root_is_refused(board, tmp_path):
+    repo, git, sha = _git_repo(tmp_path)
+    git("merge", "-q", "--ff-only", "feature")
+    alias = tmp_path / "worker-alias"
+    alias.symlink_to(repo)
+    receipt_id = _accepted_v2(board, tmp_path, [{"repo": str(alias), "sha": sha}])
+
+    result = probe_outcome(board, receipt_id, allowed_repo_roots=[repo])
+
+    assert len(result) == 1 and "allowed_repo_roots" in result[0]["skipped"]
+    assert observations(board, receipt_id) == []
+
+
 def test_symlinked_git_directory_does_not_hide_an_approved_repo(board, tmp_path):
     repo, git, sha = _git_repo(tmp_path)
     git("merge", "-q", "--ff-only", "feature")

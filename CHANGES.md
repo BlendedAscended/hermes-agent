@@ -1,3 +1,9 @@
+## 2026-12-11 05:04 (UTC) — Reject worker symlink aliases of approved roots
+
+**Changes:**
+- Reject noncanonical worker supplied repository paths before the approved root return path, closing the symlink alias bypass.
+- Add a regression proving a worker alias of an approved repository produces no observation; Hermes focused suites pass 43/43 and pinned Ruff passes.
+
 ## 2026-12-11 04:58 (UTC) — Close three D18 anchor gaps in RSI evidence
 
 **Changes:**
