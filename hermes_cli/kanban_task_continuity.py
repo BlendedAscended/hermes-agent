@@ -543,7 +543,8 @@ def _git(repo: str, *args: str) -> subprocess.CompletedProcess:
     # check=False on purpose: callers read returncode, since ancestry probes use exit 1 as a valid "no".
     command = ["git", "-C", repo, *args]
     try:
-        return subprocess.run(command, capture_output=True, text=True, timeout=30, check=False)
+        return subprocess.run(command, capture_output=True, text=True, encoding="utf-8",
+                              errors="replace", timeout=30, check=False)
     except (subprocess.TimeoutExpired, OSError) as exc:
         # One hung or unreadable repo must not abort the other commits' probes, so a failure
         # to run git is reported like any other failed probe (nonzero, with a reason).
@@ -551,25 +552,38 @@ def _git(repo: str, *args: str) -> subprocess.CompletedProcess:
 
 
 def _repo_inside(repo: str, roots) -> str | None:
-    """The real path of ``repo`` when it is, or is a linked worktree of, an approved repo.
+    """The real path of an approved repository root or its linked worktree.
 
     A receipt names its own repo, so the repo is worker controlled. Without this check a
     worker could point the probe at a throwaway repo it made, where its commit really is an
     ancestor of "main", and have the probe certify work that never landed (G14).
 
-    Comparing paths is not enough: a worker can create a repo inside an approved directory,
-    or one whose alternates borrow the real objects. So the test is the git common directory,
-    which is shared by every worktree of one repository and cannot be borrowed. Both sides
-    are compared by real path, so symlinks neither grant nor hide approval.
+    A nested directory inside an approved working tree is not itself an approved repository
+    root. Compare the worker's top level and common directory with each approved root. The
+    common directory is shared by linked worktrees and cannot be borrowed through alternates.
+    Resolve both common directories so a symlinked ``.git`` cannot hide an approved repo.
     """
     real = os.path.realpath(repo)
+    top_level = _git(real, "rev-parse", "--show-toplevel")
+    if top_level.returncode == 0 and top_level.stdout.strip():
+        worker_root = os.path.realpath(top_level.stdout.strip())
+    else:
+        bare = _git(real, "rev-parse", "--is-bare-repository")
+        if bare.returncode != 0 or bare.stdout.strip() != "true":
+            return None
+        worker_root = real
+    if worker_root != real:
+        return None
+
     common = _git(real, "rev-parse", "--path-format=absolute", "--git-common-dir")
     if common.returncode != 0 or not common.stdout.strip():
         return None
     git_dir = os.path.realpath(common.stdout.strip())
     for root in roots:
         base = os.path.realpath(str(root))
-        if git_dir in (base, os.path.join(base, ".git")):  # working tree root, or a bare repo
+        approved = _git(base, "rev-parse", "--path-format=absolute", "--git-common-dir")
+        if approved.returncode == 0 and approved.stdout.strip() and \
+                git_dir == os.path.realpath(approved.stdout.strip()):
             return real
     return None
 

@@ -34,10 +34,9 @@ from hermes_cli import kanban_task_continuity as kc
 # is not: nothing here can tell a copied PHI board from any other.
 PHI_BOARDS = frozenset({"priorzap-phi"})
 
-# Real boards: the worker session starts 5 to 27 seconds after the claim. Sessions are stamped
-# by the same clock, so the skew allowance only covers the run's whole second truncation.
+# Real boards: the worker session starts 5 to 27 seconds after the claim. Both timestamps use
+# the same clock, so a session starting before the claim is a previous worker, not clock skew.
 _SPAWN_WINDOW_SECONDS = 120
-_CLOCK_SKEW_SECONDS = 5
 _MAX_RELEVANT = 100
 _MAX_REF_LENGTH = 300
 _PROFILE_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*$")
@@ -110,7 +109,7 @@ def _state_db(home: Path, profile: str | None) -> Path | None:
     return home / "profiles" / profile / "state.db"
 
 
-def _sessions_naming_task(state: sqlite3.Connection, task_id: str, start: int) -> list[str]:
+def _sessions_naming_task(state: sqlite3.Connection, task_id: str, start: float) -> list[str]:
     """Kanban sessions that began right after the claim and name the task in their own tool calls.
 
     A worker is spawned after its run is claimed, so its session starts at the run's start. A
@@ -120,7 +119,7 @@ def _sessions_naming_task(state: sqlite3.Connection, task_id: str, start: int) -
     """
     candidates = state.execute(
         "SELECT id FROM sessions WHERE source='kanban' AND started_at >= ? AND started_at <= ? "
-        "ORDER BY started_at", (start - _CLOCK_SKEW_SECONDS, start + _SPAWN_WINDOW_SECONDS)).fetchall()
+        "ORDER BY started_at", (start, start + _SPAWN_WINDOW_SECONDS)).fetchall()
     return [row[0] for row in candidates if state.execute(
         "SELECT 1 FROM messages WHERE session_id=? AND role='assistant' AND instr(tool_calls, ?) > 0 LIMIT 1",
         (row[0], task_id)).fetchone()]
@@ -195,7 +194,7 @@ def derive_relevance(conn: sqlite3.Connection, receipt_id: int, *, hermes_home: 
         return _skipped("no state.db for this run's profile", profile=run["profile"])
     try:
         with contextlib.closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)) as state:
-            hits = _sessions_naming_task(state, row["task_id"], int(run["started_at"]))
+            hits = _sessions_naming_task(state, row["task_id"], run["started_at"])
             if not hits:
                 return _skipped("no kanban session in this window names the task id")
             if len(hits) > 1:

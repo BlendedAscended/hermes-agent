@@ -1,3 +1,17 @@
+## 2026-12-11 04:04 (UTC) — Decode Git probe output as UTF 8
+
+**Changes:**
+- Make the Kanban Git probe decode process output as UTF 8 with replacement for invalid bytes.
+- Preserve the probe's existing timeout and fail closed behavior on nonzero exits.
+
+## 2026-12-11 03:59 (UTC) — Harden Kanban outcome and relevance matching
+
+**Changes:**
+- Resolve approved Git common directories through Git itself and reject worker paths that are not repository roots, including nested directories.
+- Match relevance sessions from the exact run claim time so prior worker sessions cannot enter through a clock skew allowance.
+- Add regressions for symlinked Git metadata, nested repository paths, and a prior session one second before the claim.
+- No schema or public interface changes.
+
 ## 2026-12-10 12:29 (UTC) — Kanban outcome observations, receipt v2 and trace derived relevance (W0a, W0b)
 
 **Changes:**

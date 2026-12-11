@@ -259,6 +259,31 @@ def test_approved_repos_are_compared_by_real_path(board, tmp_path):
     assert [r["event_type"] for r in result] == ["merged"]
 
 
+def test_symlinked_git_directory_does_not_hide_an_approved_repo(board, tmp_path):
+    repo, git, sha = _git_repo(tmp_path)
+    git("merge", "-q", "--ff-only", "feature")
+    alias = tmp_path / "approved-symlink-gitdir"
+    alias.mkdir()
+    (alias / ".git").symlink_to(repo / ".git")
+    receipt_id = _accepted_v2(board, tmp_path, [{"repo": str(alias), "sha": sha}])
+
+    result = probe_outcome(board, receipt_id, allowed_repo_roots=[alias])
+
+    assert [r["event_type"] for r in result] == ["merged"]
+
+
+def test_nested_directory_is_not_an_approved_repo_root(board, tmp_path):
+    repo, _, sha = _git_repo(tmp_path)
+    nested = repo / "nested"
+    nested.mkdir()
+    receipt_id = _accepted_v2(board, tmp_path, [{"repo": str(nested), "sha": sha}])
+
+    result = probe_outcome(board, receipt_id, allowed_repo_roots=[repo])
+
+    assert len(result) == 1 and "allowed_repo_roots" in result[0]["skipped"]
+    assert observations(board, receipt_id) == []
+
+
 def test_a_git_timeout_is_reported_and_the_next_commit_is_still_probed(board, tmp_path, monkeypatch):
     repo, _, sha = _git_repo(tmp_path)
     receipt_id = _accepted_v2(board, tmp_path, [{"repo": str(repo), "sha": sha},

@@ -142,6 +142,17 @@ def test_no_session_in_the_window_records_nothing(board, tmp_path):
     assert observations(board, receipt_id) == []
 
 
+def test_a_previous_session_started_one_second_before_claim_is_not_selected(board, tmp_path):
+    receipt_id, task_id, _, profile, start = _accepted(board, tmp_path)
+    db, _ = _state(tmp_path, profile)
+    _session(db, "previous-worker", start - 1, [("kanban_show", {"task_id": task_id})])
+
+    result = _derive(board, tmp_path, receipt_id)
+
+    assert result["status"] == "skipped" and "no kanban session" in result["reason"]
+    assert observations(board, receipt_id) == []
+
+
 def test_a_wrong_worker_session_claim_is_flagged_not_trusted(board, tmp_path):
     receipt_id, task_id, _, profile, start = _accepted(board, tmp_path, version=2,
                                                       worker_session_id="claimed-elsewhere")
