@@ -233,9 +233,15 @@ def test_credentials_in_a_url_never_reach_the_stored_observation(board, tmp_path
     ])
     assert _derive(board, tmp_path, receipt_id)["status"] == "derived"
     [observed] = observations(board, receipt_id)
-    assert [item["ref"] for item in observed["payload"]["relevant"]] == ["https://api.example.com:8443/v1/items"]
+    assert [item["ref"] for item in observed["payload"]["relevant"]] == ["https://api.example.com:8443/v1/items/"]
     stored = json.dumps(observed)
     assert not any(leak in stored for leak in ("hunter2", "SECRET123", "frag-token", "svc-user"))
+
+
+def test_url_cleanup_preserves_explicit_zero_port_and_trailing_path_slash():
+    from hermes_cli.kanban_relevance import _clean_url
+
+    assert _clean_url("https://example.test:0/path/?token=secret#fragment") == "https://example.test:0/path/"
 
 
 def test_an_unreadable_state_db_is_reported_not_raised(board, tmp_path):

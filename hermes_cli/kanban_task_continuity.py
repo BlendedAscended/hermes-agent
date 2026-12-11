@@ -561,7 +561,9 @@ def _repo_inside(repo: str, roots) -> str | None:
     A nested directory inside an approved working tree is not itself an approved repository
     root. Compare the worker's top level and common directory with each approved root. The
     common directory is shared by linked worktrees and cannot be borrowed through alternates.
-    Resolve both common directories so a symlinked ``.git`` cannot hide an approved repo.
+    A matching common directory alone is insufficient: a worker can write a ``.git`` file that
+    points at an approved repository. Accept only the approved root itself or a path Git lists
+    as one of its registered worktrees.
     """
     real = os.path.realpath(repo)
     top_level = _git(real, "rev-parse", "--show-toplevel")
@@ -582,8 +584,20 @@ def _repo_inside(repo: str, roots) -> str | None:
     for root in roots:
         base = os.path.realpath(str(root))
         approved = _git(base, "rev-parse", "--path-format=absolute", "--git-common-dir")
-        if approved.returncode == 0 and approved.stdout.strip() and \
-                git_dir == os.path.realpath(approved.stdout.strip()):
+        if approved.returncode != 0 or not approved.stdout.strip() or \
+                git_dir != os.path.realpath(approved.stdout.strip()):
+            continue
+        if real == base:
+            return real
+        worktrees = _git(base, "worktree", "list", "--porcelain")
+        if worktrees.returncode != 0:
+            continue
+        registered = {
+            os.path.realpath(line.removeprefix("worktree "))
+            for line in worktrees.stdout.splitlines()
+            if line.startswith("worktree ")
+        }
+        if real in registered:
             return real
     return None
 

@@ -71,9 +71,9 @@ def _clean_url(ref: str) -> str:
     if not host:
         return ""
     netloc = f"[{host}]" if ":" in host else host
-    if port:
+    if port is not None:
         netloc += f":{port}"
-    return f"{parts.scheme}://{netloc}{parts.path}".rstrip("/")
+    return f"{parts.scheme}://{netloc}{parts.path}"
 
 
 def _normalise(ref: str) -> str:

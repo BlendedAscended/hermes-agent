@@ -1,3 +1,10 @@
+## 2026-12-11 04:19 (UTC) — Close D18 repository and URL anchor gaps
+
+**Changes:**
+- Require approved roots or Git registered worktrees for outcome probing, and preserve URL ports and paths exactly during credential stripping.
+- Updated the Kanban continuity and relevance helpers with regression tests for unregistered `.git` pointers, port 0, and trailing slash preservation.
+- No schema or runtime migration. Scoped Hermes tests passed 37/37; targeted Ruff and `git diff --check` passed.
+
 ## 2026-12-11 04:04 (UTC) — Decode Git probe output as UTF 8
 
 **Changes:**
