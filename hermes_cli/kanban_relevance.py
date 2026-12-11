@@ -61,7 +61,7 @@ def _clean_url(ref: str) -> str:
     so what is kept must not be able to carry a secret the worker happened to type into a URL.
     A secret that is itself a path segment (a webhook URL) is not detectable here.
     """
-    if any(char.isspace() or ord(char) < 32 for char in ref):
+    if any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in ref):
         return ""
     try:
         parts = urllib.parse.urlsplit(ref)

@@ -275,6 +275,12 @@ def test_url_cleanup_drops_whitespace_in_malformed_absolute_urls():
     assert _clean_url("https://exa mple.com/path") == ""
 
 
+def test_url_cleanup_drops_del_control_character():
+    from hermes_cli.kanban_relevance import _clean_url
+
+    assert _clean_url("https://example.test/path\x7f") == ""
+
+
 def test_an_unreadable_state_db_is_reported_not_raised(board, tmp_path):
     receipt_id, _, _, profile, _ = _accepted(board, tmp_path)
     _, path = _state(tmp_path, profile)

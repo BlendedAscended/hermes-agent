@@ -1,3 +1,9 @@
+## 2026-12-11 05:13 (UTC) — Reject DEL control characters in URL references
+
+**Changes:**
+- Extended URL reference sanitization to reject ASCII DEL (0x7f), which was not covered by the C0 control check.
+- Added a regression case for a DEL character in a path. No external behavior changes for valid URLs.
+
 ## 2026-12-11 05:06 (UTC) — Reject malformed spaced URLs in relevance observations
 
 **Changes:**
