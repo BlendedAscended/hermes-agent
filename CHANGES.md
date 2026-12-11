@@ -1,3 +1,9 @@
+## 2026-12-11 05:06 (UTC) — Reject malformed spaced URLs in relevance observations
+
+**Changes:**
+- Reject URL references containing whitespace or control characters before parsing, preventing malformed hostnames from being stored as relevant links.
+- Add a regression for a hostname containing a space; the canonical relevance suite passes 22/22 and pinned Ruff passes.
+
 ## 2026-12-11 05:04 (UTC) — Reject worker symlink aliases of approved roots
 
 **Changes:**
