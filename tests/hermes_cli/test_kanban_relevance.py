@@ -153,6 +153,18 @@ def test_a_previous_session_started_one_second_before_claim_is_not_selected(boar
     assert observations(board, receipt_id) == []
 
 
+def test_task_id_matching_does_not_accept_a_longer_id_with_the_same_prefix(board, tmp_path):
+    receipt_id, task_id, _, profile, start = _accepted(board, tmp_path)
+    db, _ = _state(tmp_path, profile)
+    _session(db, "prefix-collision", start + 1,
+             [("kanban_show", {"task_id": f"{task_id}-child"})])
+
+    result = _derive(board, tmp_path, receipt_id)
+
+    assert result["status"] == "skipped" and "no kanban session" in result["reason"]
+    assert observations(board, receipt_id) == []
+
+
 def test_a_wrong_worker_session_claim_is_flagged_not_trusted(board, tmp_path):
     receipt_id, task_id, _, profile, start = _accepted(board, tmp_path, version=2,
                                                       worker_session_id="claimed-elsewhere")
@@ -242,6 +254,12 @@ def test_url_cleanup_preserves_explicit_zero_port_and_trailing_path_slash():
     from hermes_cli.kanban_relevance import _clean_url
 
     assert _clean_url("https://example.test:0/path/?token=secret#fragment") == "https://example.test:0/path/"
+
+
+def test_url_cleanup_preserves_brackets_for_ipvfuture_hosts():
+    from hermes_cli.kanban_relevance import _clean_url
+
+    assert _clean_url("https://[v1.foo]:80/path/") == "https://[v1.foo]:80/path/"
 
 
 def test_an_unreadable_state_db_is_reported_not_raised(board, tmp_path):

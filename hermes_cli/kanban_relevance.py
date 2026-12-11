@@ -70,7 +70,8 @@ def _clean_url(ref: str) -> str:
         return ""
     if not host:
         return ""
-    netloc = f"[{host}]" if ":" in host else host
+    authority = parts.netloc.rsplit("@", 1)[-1]
+    netloc = f"[{host}]" if authority.startswith("[") or ":" in host else host
     if port is not None:
         netloc += f":{port}"
     return f"{parts.scheme}://{netloc}{parts.path}"
@@ -109,6 +110,34 @@ def _state_db(home: Path, profile: str | None) -> Path | None:
     return home / "profiles" / profile / "state.db"
 
 
+def _contains_task_id(value: Any, task_id: str) -> bool:
+    if isinstance(value, dict):
+        return value.get("task_id") == task_id or any(_contains_task_id(item, task_id) for item in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(_contains_task_id(item, task_id) for item in value)
+    return False
+
+
+def _tool_calls_name_task(raw_calls: str, task_id: str) -> bool:
+    try:
+        calls = json.loads(raw_calls)
+    except (TypeError, json.JSONDecodeError):
+        return False
+    if not isinstance(calls, list):
+        return False
+    for call in calls:
+        function = call.get("function") if isinstance(call, dict) else None
+        arguments = function.get("arguments") if isinstance(function, dict) else None
+        if isinstance(arguments, str):
+            try:
+                arguments = json.loads(arguments)
+            except json.JSONDecodeError:
+                continue
+        if _contains_task_id(arguments, task_id):
+            return True
+    return False
+
+
 def _sessions_naming_task(state: sqlite3.Connection, task_id: str, start: float) -> list[str]:
     """Kanban sessions that began right after the claim and name the task in their own tool calls.
 
@@ -120,9 +149,14 @@ def _sessions_naming_task(state: sqlite3.Connection, task_id: str, start: float)
     candidates = state.execute(
         "SELECT id FROM sessions WHERE source='kanban' AND started_at >= ? AND started_at <= ? "
         "ORDER BY started_at", (start, start + _SPAWN_WINDOW_SECONDS)).fetchall()
-    return [row[0] for row in candidates if state.execute(
-        "SELECT 1 FROM messages WHERE session_id=? AND role='assistant' AND instr(tool_calls, ?) > 0 LIMIT 1",
-        (row[0], task_id)).fetchone()]
+    matches = []
+    for (session_id,) in candidates:
+        calls = state.execute(
+            "SELECT tool_calls FROM messages WHERE session_id=? AND role='assistant' "
+            "AND tool_calls IS NOT NULL AND tool_calls != ''", (session_id,)).fetchall()
+        if any(_tool_calls_name_task(raw_calls, task_id) for (raw_calls,) in calls):
+            matches.append(session_id)
+    return matches
 
 
 def _trace(state: sqlite3.Connection, session_id: str) -> tuple[list[dict], int]:

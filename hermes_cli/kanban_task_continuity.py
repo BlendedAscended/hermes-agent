@@ -565,7 +565,8 @@ def _repo_inside(repo: str, roots) -> str | None:
     points at an approved repository. Accept only the approved root itself or a path Git lists
     as one of its registered worktrees.
     """
-    real = os.path.realpath(repo)
+    supplied = os.path.abspath(os.path.expanduser(repo))
+    real = os.path.realpath(supplied)
     top_level = _git(real, "rev-parse", "--show-toplevel")
     if top_level.returncode == 0 and top_level.stdout.strip():
         worker_root = os.path.realpath(top_level.stdout.strip())
@@ -593,11 +594,11 @@ def _repo_inside(repo: str, roots) -> str | None:
         if worktrees.returncode != 0:
             continue
         registered = {
-            os.path.realpath(line.removeprefix("worktree "))
+            os.path.abspath(line.removeprefix("worktree "))
             for line in worktrees.stdout.splitlines()
             if line.startswith("worktree ")
         }
-        if real in registered:
+        if supplied == real and real in registered:
             return real
     return None
 

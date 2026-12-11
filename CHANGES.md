@@ -1,3 +1,10 @@
+## 2026-12-11 04:36 (UTC) — Close D18 v3 audit edge cases
+
+**Changes:**
+- Require canonical paths for registered worktrees, match session task IDs in structured tool arguments, and preserve brackets for IPvFuture URL hosts.
+- Added regression coverage for symlink aliases, task ID prefix collisions, and IPvFuture authorities.
+- Hermes focused tests passed 40/40 and targeted Ruff passed. No schema or migration changes.
+
 ## 2026-12-11 04:19 (UTC) — Close D18 repository and URL anchor gaps
 
 **Changes:**

@@ -249,6 +249,20 @@ def test_a_linked_worktree_of_an_approved_repo_is_probed(board, tmp_path):
     assert observations(board, receipt_id)[0]["payload"]["repo"] == str(worktree.resolve())
 
 
+def test_a_symlink_alias_cannot_borrow_a_registered_worktrees_approval(board, tmp_path):
+    repo, git, sha = _git_repo(tmp_path)
+    worktree = tmp_path / "registered-wt"
+    git("worktree", "add", "-q", str(worktree), "feature")
+    alias = tmp_path / "unregistered-alias"
+    alias.symlink_to(worktree)
+    receipt_id = _accepted_v2(board, tmp_path, [{"repo": str(alias), "sha": sha}])
+
+    result = probe_outcome(board, receipt_id, allowed_repo_roots=[repo])
+
+    assert len(result) == 1 and "allowed_repo_roots" in result[0]["skipped"]
+    assert observations(board, receipt_id) == []
+
+
 def test_an_unregistered_gitfile_cannot_spoof_an_approved_common_directory(board, tmp_path):
     repo, _, sha = _git_repo(tmp_path)
     spoof = tmp_path / "unregistered-worktree"
