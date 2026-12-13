@@ -308,7 +308,7 @@ def test_child_result_names_the_model_that_actually_answered():
     parent on both the normal and the fabricated (failed) result entry."""
     from types import SimpleNamespace
 
-    from tools.delegate_tool_child_run import _fabricated_entry, _fallback_report
+    from agent.subagents.child_run import _fabricated_entry, _fallback_report
 
     fell_back = SimpleNamespace(_fallback_activated=True, _primary_runtime={"model": "gpt-6-luna"},
                                 model="deepseek-flash", provider="deepseek", _delegate_route=None)

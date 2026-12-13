@@ -52,11 +52,11 @@ _CONFIG_SCHEMA_TYPES: dict[str, tuple] = {
 }
 
 # Parsed documents are immutable by convention and only read while manifests are rebuilt.
-_MANIFEST_DOC_CACHE: dict[tuple[str, tuple], Mapping] = {}
+_MANIFEST_DOC_CACHE: dict[tuple[str, tuple], tuple[Mapping, str]] = {}
 _MANIFEST_DOC_CACHE_MAX = 4096
 
 
-def _read_manifest_document(manifest_file: Path) -> Any:
+def _read_manifest_document(manifest_file: Path) -> tuple[Any, str]:
     """Read a manifest once per file revision; callers build fresh manifest objects from it."""
     from utils import file_signature
 
@@ -69,12 +69,13 @@ def _read_manifest_document(manifest_file: Path) -> Any:
         cached = _MANIFEST_DOC_CACHE.get(key)
         if cached is not None:
             return cached
-    data = fast_safe_load(manifest_file.read_text(encoding="utf-8-sig")) or {}
+    text = manifest_file.read_text(encoding="utf-8-sig")
+    data = fast_safe_load(text) or {}
     if signature is not None and isinstance(data, Mapping):
         if len(_MANIFEST_DOC_CACHE) >= _MANIFEST_DOC_CACHE_MAX:
             _MANIFEST_DOC_CACHE.clear()
-        _MANIFEST_DOC_CACHE[key] = data
-    return data
+        _MANIFEST_DOC_CACHE[key] = (data, text)
+    return data, text
 
 
 def _plugins_debug() -> bool:
@@ -619,7 +620,7 @@ def parse_manifest_file(
         if yaml is None:
             logger.warning("ruamel.yaml not installed – cannot load %s", manifest_file)
             return None
-        data = _read_manifest_document(manifest_file)
+        data, text = _read_manifest_document(manifest_file)
         if not isinstance(data, Mapping):
             logger.warning("Failed to parse %s: top level must be a mapping, got %s (#14066)",
                            manifest_file, type(data).__name__)
