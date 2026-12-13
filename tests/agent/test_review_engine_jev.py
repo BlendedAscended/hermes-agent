@@ -129,7 +129,7 @@ class TestStartReviewMetadata:
         monkeypatch.setattr(re_mod, "_load_review_credentials_cfg", lambda: None)
         monkeypatch.setattr(re_mod, "_jev_review_pick", lambda g, c: _pick())
         seen = {}
-        import tools.delegate_tool as dt
+        import agent.subagents.spawn as dt
         def fake_delegate_task(**kwargs):
             seen.update(kwargs)
             return json.dumps({"status": "dispatched", "delegation_id": "d1"})
@@ -142,7 +142,7 @@ class TestStartReviewMetadata:
     def test_dispatch_without_a_pick_has_no_pick_metadata(self, monkeypatch):
         monkeypatch.setattr(re_mod, "_load_review_credentials_cfg", lambda: None)
         monkeypatch.setattr(re_mod, "_jev_review_pick", lambda g, c: None)
-        import tools.delegate_tool as dt
+        import agent.subagents.spawn as dt
         monkeypatch.setattr(dt, "delegate_task",
                             lambda **kw: json.dumps({"status": "dispatched", "delegation_id": "d1"}))
         result = re_mod.start_review(object(), [{"role": "user", "content": "review this"}])
