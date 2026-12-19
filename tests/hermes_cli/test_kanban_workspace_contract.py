@@ -318,11 +318,11 @@ def _capture_spawn_env(kb, monkeypatch, workspace: str, *, kind: str):
     # This test is about the two workspace vars, not about env sanitisation, and
     # build_subprocess_env resolves the install's payload manifest (a read of the
     # real ~/.hermes on a source checkout that lives under it). Stub the seam.
-    import tools.environments.local as _local
-    import tools.process_registry as _registry
+    import terminal_backends.local as _local
+    from gateway import systemd_scope as _scope
 
     monkeypatch.setattr(_local, "build_subprocess_env", lambda **kw: dict(os.environ))
-    monkeypatch.setattr(_registry, "systemd_user_bus_env", lambda env: env)
+    monkeypatch.setattr(_scope, "systemd_user_bus_env", lambda env: env)
 
     captured: dict = {}
 

@@ -23,7 +23,7 @@ _DISCOVERY_SWITCH_INTERVAL_S = 0.0005
 
 
 def _run(config, monkeypatch):
-    import tools.mcp_tool_discovery as discovery
+    import tools.mcp.manager as discovery
 
     seen = {}
 

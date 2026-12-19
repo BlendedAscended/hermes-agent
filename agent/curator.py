@@ -219,7 +219,7 @@ def _archive_as_curator(_u, name: str) -> bool:
     """Archive via skill_usage with the ledger actor tagged 'curator', so the ledger entry reads as an autonomous transition, not a foreground call.
     When ``skills.write_approval`` is enabled, stage an ``archive_curator`` proposal and record a ``proposal_staged`` verdict instead of mutating disk."""
     try:
-        from tools import write_approval as wa
+        from approval import write_approval as wa
         gate_on = wa.write_approval_enabled(wa.SKILLS)
     except Exception:
         gate_on = False
