@@ -126,7 +126,7 @@ def kanban_postgres_dsn() -> Optional[str]:
         p = Path(dsn_file).expanduser()
         if p.is_file():
             try:
-                content = p.read_text(encoding="utf-8").strip()
+                content = p.read_text(encoding="utf-8-sig").strip()
             except OSError:
                 return None
             if content:
@@ -1064,14 +1064,15 @@ class PgKanbanConnection:
         return self
 
     def __exit__(self, exc_type, _exc, _tb) -> None:
-        if self.in_transaction:
-            try:
-                if exc_type is None:
-                    self.commit()
-                else:
-                    self.rollback()
-            except Exception:
-                pass
+        if not self.in_transaction:
+            return
+        if exc_type is None:
+            # Like sqlite3: a commit that did not happen must reach the caller.
+            self.commit()
+            return
+        # The body's own exception is already propagating; a failed rollback must not replace it.
+        with contextlib.suppress(sqlite3.Error):
+            self.rollback()
 
 
 def is_postgres_connection(conn: Any) -> bool:

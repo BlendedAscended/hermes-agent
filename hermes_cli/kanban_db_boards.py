@@ -43,8 +43,8 @@ def read_board_metadata(board: Optional[str] = None) -> dict:
     if _kpg.kanban_postgres_enabled():
         try:
             return _kpg.pg_read_board_metadata(slug)
-        except Exception:
-            pass
+        except _kb.sqlite3.Error as exc:
+            _kb._log.warning("Cannot read board %s from PostgreSQL; using defaults: %s", slug, exc)
     meta: dict[str, Any] = {
         "slug": slug,
         "name": _default_board_display_name(slug),

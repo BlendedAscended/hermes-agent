@@ -16,6 +16,7 @@ from pathlib import Path
 import secrets
 import shutil
 import socket
+import sqlite3
 import subprocess
 import tempfile
 import time
@@ -397,6 +398,38 @@ def test_board_lifecycle_and_strict_isolation(pg_env):
     assert "council" in [b["slug"] for b in kb.list_boards(include_archived=True)]
     with pytest.raises(ValueError, match="archived"):
         kbc.connect(board="council")
+
+
+def test_a_commit_that_fails_reaches_the_caller(pg_env):
+    from hermes_cli import kanban_pg
+
+    conn = kanban_pg.open_pg_kanban(board="default")
+    try:
+        _cols, rows, _rc = conn._transport.execute_query("SELECT pg_backend_pid()")
+        kill = f"SELECT pg_terminate_backend({int(rows[0][0])})"
+        with pytest.raises(sqlite3.Error):
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                assert conn.in_transaction
+                subprocess.run(pg_env["cluster"]["admin_base"] + ["-d", "hermes_kanban", "-c", kill], check=True)
+    finally:
+        conn.close()
+
+
+def test_the_body_error_survives_a_failed_rollback(pg_env):
+    from hermes_cli import kanban_pg
+
+    conn = kanban_pg.open_pg_kanban(board="default")
+    try:
+        _cols, rows, _rc = conn._transport.execute_query("SELECT pg_backend_pid()")
+        kill = f"SELECT pg_terminate_backend({int(rows[0][0])})"
+        with pytest.raises(LookupError, match="body"):
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                subprocess.run(pg_env["cluster"]["admin_base"] + ["-d", "hermes_kanban", "-c", kill], check=True)
+                raise LookupError("body")
+    finally:
+        conn.close()
 
 
 def test_task_graph_comments_notify_and_retarget(pg_env):

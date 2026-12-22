@@ -332,7 +332,10 @@ class WireConnection:
     def _recv_exact(self, n: int) -> bytes:
         assert self._sock is not None
         while len(self._buf) < n:
-            chunk = self._sock.recv(max(4096, n - len(self._buf)))
+            try:
+                chunk = self._sock.recv(max(4096, n - len(self._buf)))
+            except OSError as exc:
+                raise PgOperationalError(f"PostgreSQL receive failed: {exc}") from exc
             if not chunk:
                 raise PgOperationalError("PostgreSQL server closed the connection unexpectedly")
             self._buf.extend(chunk)
