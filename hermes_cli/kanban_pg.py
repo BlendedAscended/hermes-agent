@@ -23,6 +23,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -113,15 +114,18 @@ _BOARD_META_KNOWN_KEYS = frozenset({
 # --- Configuration ---
 
 
+_log = logging.getLogger(__name__)
+
+
 def kanban_postgres_dsn() -> Optional[str]:
     """Return configured PostgreSQL DSN for Kanban, or ``None`` when SQLite is active."""
-    backend = os.environ.get("HERMES_KANBAN_BACKEND", "").strip().lower()
+    backend = os.environ.get("HERMES_KANBAN_BACKEND", "").strip().lower()  # health: allow HX002 -- ADR-324 opt-in backend selector
     if backend == "sqlite":
         return None
-    dsn = os.environ.get("HERMES_KANBAN_DATABASE_URL", "").strip()
+    dsn = os.environ.get("HERMES_KANBAN_DATABASE_URL", "").strip()  # health: allow HX002 -- ADR-324 Postgres DSN credential
     if dsn:
         return dsn
-    dsn_file = os.environ.get("HERMES_KANBAN_DATABASE_URL_FILE", "").strip()
+    dsn_file = os.environ.get("HERMES_KANBAN_DATABASE_URL_FILE", "").strip()  # health: allow HX002 -- ADR-324 Postgres DSN secret file path
     if dsn_file:
         p = Path(dsn_file).expanduser()
         if p.is_file():
@@ -139,8 +143,23 @@ def kanban_postgres_enabled() -> bool:
     return kanban_postgres_dsn() is not None
 
 
+def maybe_pg_board_exists(slug: str) -> Optional[bool]:
+    """Return PG board existence when PG mode is active, else ``None``."""
+    return pg_board_exists(slug) if kanban_postgres_enabled() else None
+
+
+def open_other_board_for_count(slug: str, current_slug: str, current_path: Optional[str], kb_mod: Any, kbc_mod: Any) -> Any:
+    """Open a sibling board connection for running-task counts, or ``None`` to skip."""
+    if kanban_postgres_enabled():
+        return None if slug == current_slug else kbc_mod.connect_readonly(board=slug)
+    path = kb_mod.kanban_db_path(board=slug).expanduser()
+    if current_path is not None and str(path.resolve()) == current_path:
+        return None
+    return kbc_mod.connect(board=slug) if path.exists() else None
+
+
 def kanban_postgres_schema() -> str:
-    raw = os.environ.get("HERMES_KANBAN_PG_SCHEMA", DEFAULT_PG_SCHEMA).strip() or DEFAULT_PG_SCHEMA
+    raw = os.environ.get("HERMES_KANBAN_PG_SCHEMA", DEFAULT_PG_SCHEMA).strip() or DEFAULT_PG_SCHEMA  # health: allow HX002 -- ADR-324 schema override for isolated test DBs
     if not _SCHEMA_NAME_RE.match(raw):
         raise ValueError(f"Invalid HERMES_KANBAN_PG_SCHEMA: {raw!r}")
     return raw
@@ -579,6 +598,106 @@ def replace_placeholders(
     return "".join(out), bound
 
 
+def _translate_select_sql(cleaned: str, upper: str, params: Sequence[Any], schema: str, board_slug: str, style: str) -> tuple[str, list[Any], bool]:
+    tables = _referenced_board_tables(cleaned)
+    if not tables:
+        pg_sql, pg_params = replace_placeholders(cleaned, params, style=style)
+        return pg_sql, pg_params, False
+    ctes = _build_ctes(tables, schema, board_slug)
+    if upper.startswith("WITH RECURSIVE "):
+        rewritten = f"WITH RECURSIVE {ctes}, {cleaned[len('WITH RECURSIVE '):]}"
+    elif upper.startswith("WITH "):
+        rewritten = f"WITH {ctes}, {cleaned[len('WITH '):]}"
+    else:
+        rewritten = f"WITH {ctes} {cleaned}"
+    pg_sql, pg_params = replace_placeholders(rewritten, params, style=style)
+    return pg_sql, pg_params, False
+
+
+def _rewrite_insert_values(tbl: str, cols: list[str], after_cols: str, board_lit: str, params: Sequence[Any]) -> tuple[str, str, str]:
+    val_part = after_cols[6:].lstrip()
+    if not val_part.startswith("("):
+        return f"VALUES {val_part}", "", ""
+    v_close = _find_matching_paren(val_part, 0)
+    if v_close < 0:
+        return after_cols, "", ""
+    inner, tail = val_part[1:v_close], val_part[v_close + 1 :]
+    extra_cols = extra_vals = ""
+    if tbl == "tasks" and "execution_plane" not in {c.lower() for c in cols}:
+        plane = _detect_grok_bot_plane(cols, _split_top_level_csv(inner), params)
+        if plane != "hermes":
+            extra_cols, extra_vals = ", execution_plane", f", {_sql_quote_str(plane)}"
+    return f"VALUES ({board_lit}, {inner}{extra_vals}){tail}", extra_cols, ""
+
+
+def _translate_insert_sql(m_ins: re.Match[str], params: Sequence[Any], schema: str, board_slug: str, board_lit: str, style: str) -> Optional[tuple[str, list[Any], bool]]:
+    ignore_conflict = bool(m_ins.group(1))
+    tbl, rest = m_ins.group(2).lower(), m_ins.group(3)
+    if tbl not in PG_BOARD_TABLE_COLUMNS:
+        return None
+    if rest.startswith("("):
+        close_idx = _find_matching_paren(rest, 0)
+        if close_idx < 0:
+            raise PgDatabaseError(f"Unclosed column list in INSERT INTO {tbl}")
+        cols = [c.strip().strip('"') for c in rest[1:close_idx].split(",") if c.strip()]
+        after_cols = rest[close_idx + 1 :].lstrip()
+    else:
+        cols, after_cols = list(PG_BOARD_TABLE_COLUMNS[tbl]), rest.lstrip()
+    after_upper = after_cols.upper()
+    prefix_cte = extra_cols = ""
+    body_sql = after_cols
+    if after_upper.startswith("VALUES"):
+        body_sql, extra_cols, prefix_cte = _rewrite_insert_values(tbl, cols, after_cols, board_lit, params)
+    elif after_upper.startswith(("SELECT ", "SELECT\n", "WITH ")):
+        ref_tables = _referenced_board_tables(after_cols)
+        prefix_cte = f"WITH {_build_ctes(ref_tables, schema, board_slug)} " if ref_tables else ""
+        m_sel = re.match(r"^SELECT\s+", after_cols, re.IGNORECASE)
+        if m_sel:
+            body_sql = f"SELECT {board_lit}, {after_cols[m_sel.end():]}"
+    code_upper = _code_only_text(body_sql).upper()
+    if ignore_conflict and "ON CONFLICT" not in code_upper:
+        body_sql = f"{body_sql} ON CONFLICT DO NOTHING"
+    expects_id = tbl in IDENTITY_TABLES and "RETURNING " not in code_upper
+    if expects_id:
+        body_sql = f"{body_sql} RETURNING id"
+    rewritten = f"{prefix_cte}INSERT INTO {schema}.{tbl} (board, {', '.join(cols)}{extra_cols}) {body_sql}"
+    pg_sql, pg_params = replace_placeholders(rewritten, params, style=style)
+    return pg_sql, pg_params, expects_id
+
+
+def _translate_update_sql(m_upd: re.Match[str], params: Sequence[Any], schema: str, board_slug: str, board_lit: str, style: str) -> Optional[tuple[str, list[Any], bool]]:
+    tbl, alias_candidate, rest = m_upd.group(1).lower(), m_upd.group(2), m_upd.group(3)
+    if tbl not in PG_BOARD_TABLE_COLUMNS:
+        return None
+    alias = None if (alias_candidate and alias_candidate.upper() == "SET") else alias_candidate
+    set_clause, where_clause = _split_top_level_where(rest)
+    qualifier = alias or f"{schema}.{tbl}"
+    target_sql = f"{schema}.{tbl} {alias}" if alias else f"{schema}.{tbl}"
+    sub_tables = _referenced_board_tables(f"{set_clause} {where_clause or ''}")
+    prefix_cte = f"WITH {_build_ctes(sub_tables, schema, board_slug)} " if sub_tables else ""
+    where_sql = f"{qualifier}.board = {board_lit} AND ({where_clause})" if where_clause else f"{qualifier}.board = {board_lit}"
+    pg_sql, pg_params = replace_placeholders(f"{prefix_cte}UPDATE {target_sql} SET {set_clause} WHERE {where_sql}", params, style=style)
+    return pg_sql, pg_params, False
+
+
+def _translate_delete_sql(m_del: re.Match[str], params: Sequence[Any], schema: str, board_slug: str, board_lit: str, style: str) -> Optional[tuple[str, list[Any], bool]]:
+    tbl, alias_candidate, rest = m_del.group(1).lower(), m_del.group(2), m_del.group(3).strip()
+    if tbl not in PG_BOARD_TABLE_COLUMNS:
+        return None
+    if alias_candidate and alias_candidate.upper() == "WHERE":
+        alias, rest = None, f"WHERE {rest}"
+    else:
+        alias = alias_candidate
+    _, where_clause = _split_top_level_where(rest)
+    qualifier = alias or f"{schema}.{tbl}"
+    target_sql = f"{schema}.{tbl} {alias}" if alias else f"{schema}.{tbl}"
+    sub_tables = _referenced_board_tables(where_clause or "")
+    prefix_cte = f"WITH {_build_ctes(sub_tables, schema, board_slug)} " if sub_tables else ""
+    where_sql = f"{qualifier}.board = {board_lit} AND ({where_clause})" if where_clause else f"{qualifier}.board = {board_lit}"
+    pg_sql, pg_params = replace_placeholders(f"{prefix_cte}DELETE FROM {target_sql} WHERE {where_sql}", params, style=style)
+    return pg_sql, pg_params, False
+
+
 def translate_kanban_sql(
     sql: str,
     params: Sequence[Any],
@@ -594,151 +713,23 @@ def translate_kanban_sql(
     cleaned = _strip_comments(sql).strip().rstrip(";").strip()
     if not cleaned:
         return "", [], False
-
     upper = cleaned.upper()
-    board_lit = _sql_quote_str(board_slug)
-
-    # Transaction control mapping.
     if upper in ("BEGIN IMMEDIATE", "BEGIN EXCLUSIVE", "BEGIN DEFERRED"):
         return "BEGIN", [], False
-
-    # Already schema-qualified / non-board queries pass straight through placeholder rewrite.
     if f"{schema}." in cleaned:
         pg_sql, pg_params = replace_placeholders(cleaned, params, style=style)
         return pg_sql, pg_params, False
-
-    # SELECT / WITH queries -> prepend board-scoped CTEs.
-    if upper.startswith("SELECT ") or upper.startswith("SELECT\n") or upper.startswith("WITH "):
-        tables = _referenced_board_tables(cleaned)
-        if not tables:
-            pg_sql, pg_params = replace_placeholders(cleaned, params, style=style)
-            return pg_sql, pg_params, False
-        ctes = _build_ctes(tables, schema, board_slug)
-        if upper.startswith("WITH RECURSIVE "):
-            rewritten = f"WITH RECURSIVE {ctes}, {cleaned[len('WITH RECURSIVE '):]}"
-        elif upper.startswith("WITH "):
-            rewritten = f"WITH {ctes}, {cleaned[len('WITH '):]}"
-        else:
-            rewritten = f"WITH {ctes} {cleaned}"
-        pg_sql, pg_params = replace_placeholders(rewritten, params, style=style)
-        return pg_sql, pg_params, False
-
-    # INSERT [OR IGNORE] INTO <table> ...
-    m_ins = re.match(r"^INSERT\s+(OR\s+IGNORE\s+)?INTO\s+([A-Za-z_][A-Za-z0-9_]*)\s*(.*)$", cleaned, re.IGNORECASE | re.DOTALL)
-    if m_ins:
-        ignore_conflict = bool(m_ins.group(1))
-        tbl = m_ins.group(2).lower()
-        rest = m_ins.group(3)
-        if tbl in PG_BOARD_TABLE_COLUMNS:
-            cols: list[str]
-            if rest.startswith("("):
-                close_idx = _find_matching_paren(rest, 0)
-                if close_idx < 0:
-                    raise PgDatabaseError(f"Unclosed column list in INSERT INTO {tbl}")
-                cols = [c.strip().strip('"') for c in rest[1:close_idx].split(",") if c.strip()]
-                after_cols = rest[close_idx + 1 :].lstrip()
-            else:
-                cols = list(PG_BOARD_TABLE_COLUMNS[tbl])
-                after_cols = rest.lstrip()
-
-            after_upper = after_cols.upper()
-            prefix_cte = ""
-            extra_cols = ""
-            extra_vals = ""
-            body_sql = after_cols
-            if after_upper.startswith("VALUES"):
-                val_part = after_cols[6:].lstrip()
-                if val_part.startswith("("):
-                    v_close = _find_matching_paren(val_part, 0)
-                    if v_close >= 0:
-                        inner = val_part[1:v_close]
-                        tail = val_part[v_close + 1 :]
-                        if tbl == "tasks" and "execution_plane" not in {c.lower() for c in cols}:
-                            exprs = _split_top_level_csv(inner)
-                            plane = _detect_grok_bot_plane(cols, exprs, params)
-                            if plane != "hermes":
-                                extra_cols = ", execution_plane"
-                                extra_vals = f", {_sql_quote_str(plane)}"
-                        body_sql = f"VALUES ({board_lit}, {inner}{extra_vals}){tail}"
-                else:
-                    body_sql = f"VALUES {val_part}"
-            elif after_upper.startswith("SELECT ") or after_upper.startswith("SELECT\n") or after_upper.startswith("WITH "):
-                ref_tables = _referenced_board_tables(after_cols)
-                if ref_tables:
-                    prefix_cte = f"WITH {_build_ctes(ref_tables, schema, board_slug)} "
-                # Inject board literal right after the top-level SELECT keyword.
-                m_sel = re.match(r"^SELECT\s+", after_cols, re.IGNORECASE)
-                if m_sel:
-                    body_sql = f"SELECT {board_lit}, {after_cols[m_sel.end():]}"
-
-            has_on_conflict = "ON CONFLICT" in _code_only_text(body_sql).upper()
-            if ignore_conflict and not has_on_conflict:
-                body_sql = f"{body_sql} ON CONFLICT DO NOTHING"
-
-            expects_id = tbl in IDENTITY_TABLES and "RETURNING " not in _code_only_text(body_sql).upper()
-            if expects_id:
-                body_sql = f"{body_sql} RETURNING id"
-
-            col_csv = ", ".join(cols)
-            rewritten = f"{prefix_cte}INSERT INTO {schema}.{tbl} (board, {col_csv}{extra_cols}) {body_sql}"
-            pg_sql, pg_params = replace_placeholders(rewritten, params, style=style)
-            return pg_sql, pg_params, expects_id
-
-    # UPDATE <table> [AS alias] SET <set_clause> [WHERE <where_clause>]
-    m_upd = re.match(
-        r"^UPDATE\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s+(?:AS\s+)?([A-Za-z_][A-Za-z0-9_]*))?\s+SET\s+(.*)$",
-        cleaned,
-        re.IGNORECASE | re.DOTALL,
-    )
-    if m_upd:
-        tbl = m_upd.group(1).lower()
-        alias_candidate = m_upd.group(2)
-        if alias_candidate and alias_candidate.upper() == "SET":
-            alias = None
-        else:
-            alias = alias_candidate
-        rest = m_upd.group(3)
-        if tbl in PG_BOARD_TABLE_COLUMNS:
-            set_clause, where_clause = _split_top_level_where(rest)
-            qualifier = alias or f"{schema}.{tbl}"
-            target_sql = f"{schema}.{tbl} {alias}" if alias else f"{schema}.{tbl}"
-            sub_tables = _referenced_board_tables(f"{set_clause} {where_clause or ''}")
-            prefix_cte = f"WITH {_build_ctes(sub_tables, schema, board_slug)} " if sub_tables else ""
-            if where_clause:
-                rewritten = f"{prefix_cte}UPDATE {target_sql} SET {set_clause} WHERE {qualifier}.board = {board_lit} AND ({where_clause})"
-            else:
-                rewritten = f"{prefix_cte}UPDATE {target_sql} SET {set_clause} WHERE {qualifier}.board = {board_lit}"
-            pg_sql, pg_params = replace_placeholders(rewritten, params, style=style)
-            return pg_sql, pg_params, False
-
-    # DELETE FROM <table> [AS alias] [WHERE <where_clause>]
-    m_del = re.match(
-        r"^DELETE\s+FROM\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s+(?:AS\s+)?([A-Za-z_][A-Za-z0-9_]*))?(.*)$",
-        cleaned,
-        re.IGNORECASE | re.DOTALL,
-    )
-    if m_del:
-        tbl = m_del.group(1).lower()
-        alias_candidate = m_del.group(2)
-        rest = m_del.group(3).strip()
-        if alias_candidate and alias_candidate.upper() == "WHERE":
-            alias = None
-            rest = f"WHERE {rest}"
-        else:
-            alias = alias_candidate
-        if tbl in PG_BOARD_TABLE_COLUMNS:
-            _, where_clause = _split_top_level_where(rest)
-            qualifier = alias or f"{schema}.{tbl}"
-            target_sql = f"{schema}.{tbl} {alias}" if alias else f"{schema}.{tbl}"
-            sub_tables = _referenced_board_tables(where_clause or "")
-            prefix_cte = f"WITH {_build_ctes(sub_tables, schema, board_slug)} " if sub_tables else ""
-            if where_clause:
-                rewritten = f"{prefix_cte}DELETE FROM {target_sql} WHERE {qualifier}.board = {board_lit} AND ({where_clause})"
-            else:
-                rewritten = f"{prefix_cte}DELETE FROM {target_sql} WHERE {qualifier}.board = {board_lit}"
-            pg_sql, pg_params = replace_placeholders(rewritten, params, style=style)
-            return pg_sql, pg_params, False
-
+    if upper.startswith(("SELECT ", "SELECT\n", "WITH ")):
+        return _translate_select_sql(cleaned, upper, params, schema, board_slug, style)
+    board_lit = _sql_quote_str(board_slug)
+    for pattern, handler in (
+        (r"^INSERT\s+(OR\s+IGNORE\s+)?INTO\s+([A-Za-z_][A-Za-z0-9_]*)\s*(.*)$", _translate_insert_sql),
+        (r"^UPDATE\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s+(?:AS\s+)?([A-Za-z_][A-Za-z0-9_]*))?\s+SET\s+(.*)$", _translate_update_sql),
+        (r"^DELETE\s+FROM\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s+(?:AS\s+)?([A-Za-z_][A-Za-z0-9_]*))?(.*)$", _translate_delete_sql),
+    ):
+        match = re.match(pattern, cleaned, re.IGNORECASE | re.DOTALL)
+        if match and (translated := handler(match, params, schema, board_slug, board_lit, style)) is not None:
+            return translated
     pg_sql, pg_params = replace_placeholders(cleaned, params, style=style)
     return pg_sql, pg_params, False
 
@@ -806,8 +797,8 @@ class _Psycopg2Transport:
             self.closed = True
             try:
                 self._conn.close()
-            except Exception:
-                pass
+            except Exception:  # health: allow BLE001 -- closing a possibly broken driver connection
+                _log.debug("Ignoring psycopg2 close failure", exc_info=True)
 
 
 class _WireTransport:
@@ -832,7 +823,7 @@ class _WireTransport:
 
 
 def _open_raw_transport(dsn: str) -> Any:
-    choice = os.environ.get("HERMES_KANBAN_PG_DRIVER", "auto").strip().lower()
+    choice = os.environ.get("HERMES_KANBAN_PG_DRIVER", "auto").strip().lower()  # health: allow HX002 -- ADR-324 transport driver selector
     if choice != "wire":
         try:
             import psycopg2  # type: ignore[import-not-found]
@@ -1142,7 +1133,8 @@ def pg_dispatch_tick_lock(board_slug: str):
             f"SELECT pg_try_advisory_lock(hashtext('hermes_kanban_dispatch'), hashtext({_sql_quote_str(board_slug)}))"
         )
         acquired = bool(rows and rows[0][0])
-    except Exception:
+    except Exception:  # health: allow BLE001 -- fail closed to acquired=False when PG lock probe errors
+        _log.debug("PostgreSQL advisory tick lock failed for %s", board_slug, exc_info=True)
         acquired = False
     try:
         yield acquired
@@ -1153,8 +1145,8 @@ def pg_dispatch_tick_lock(board_slug: str):
                     transport.execute_query(
                         f"SELECT pg_advisory_unlock(hashtext('hermes_kanban_dispatch'), hashtext({_sql_quote_str(board_slug)}))"
                     )
-            except Exception:
-                pass
+            except Exception:  # health: allow BLE001 -- best-effort unlock before closing the session
+                _log.debug("PostgreSQL advisory unlock failed for %s", board_slug, exc_info=True)
             finally:
                 transport.close()
 

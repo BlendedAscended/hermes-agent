@@ -360,6 +360,65 @@ class WireConnection:
         except OSError as exc:
             raise PgOperationalError(f"PostgreSQL send failed: {exc}") from exc
 
+    def _handle_scram_init(self, payload: bytes, scram_state: dict[str, Any], _password: str) -> None:
+        mechs_raw = payload[4:].split(b"\x00")
+        mechs = [m.decode("ascii", errors="ignore") for m in mechs_raw if m]
+        if "SCRAM-SHA-256" not in mechs:
+            raise PgOperationalError(f"Unsupported PostgreSQL SASL mechanisms: {mechs}")
+        client_nonce = base64.b64encode(secrets.token_bytes(18)).decode("ascii")
+        client_first_bare = f"n=,r={client_nonce}"
+        client_first = f"n,,{client_first_bare}".encode()
+        scram_state["nonce"] = client_nonce
+        scram_state["client_first_bare"] = client_first_bare
+        init_payload = (
+            b"SCRAM-SHA-256\x00"
+            + struct.pack("!I", len(client_first))
+            + client_first
+        )
+        self._send_all(_pack_msg(b"p", init_payload))
+
+    def _handle_scram_continue(self, payload: bytes, scram_state: dict[str, Any], password: str) -> None:
+        server_first = payload[4:].decode("utf-8")
+        attrs = dict(part.split("=", 1) for part in server_first.split(",") if "=" in part)
+        full_nonce = attrs.get("r", "")
+        if not full_nonce.startswith(scram_state.get("nonce", "\x00")):
+            raise PgOperationalError("SCRAM-SHA-256 nonce mismatch")
+        salt = base64.b64decode(attrs["s"])
+        iters = int(attrs["i"])
+        salted_pw = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iters)
+        client_key = hmac.new(salted_pw, b"Client Key", hashlib.sha256).digest()
+        stored_key = hashlib.sha256(client_key).digest()
+        client_final_no_proof = f"c=biws,r={full_nonce}"
+        auth_msg = f"{scram_state['client_first_bare']},{server_first},{client_final_no_proof}".encode()
+        client_sig = hmac.new(stored_key, auth_msg, hashlib.sha256).digest()
+        proof = bytes(a ^ b for a, b in zip(client_key, client_sig))
+        server_key = hmac.new(salted_pw, b"Server Key", hashlib.sha256).digest()
+        scram_state["expected_server_sig"] = hmac.new(server_key, auth_msg, hashlib.sha256).digest()
+        client_final = f"{client_final_no_proof},p={base64.b64encode(proof).decode('ascii')}".encode()
+        self._send_all(_pack_msg(b"p", client_final))
+
+    def _handle_scram_final(self, payload: bytes, scram_state: dict[str, Any], _password: str) -> None:
+        server_final = payload[4:].decode("utf-8")
+        attrs = dict(part.split("=", 1) for part in server_final.split(",") if "=" in part)
+        sig_b64 = attrs.get("v", "")
+        expected = scram_state.get("expected_server_sig")
+        if expected is None or not hmac.compare_digest(base64.b64decode(sig_b64), expected):
+            raise PgOperationalError("SCRAM-SHA-256 server signature verification failed")
+
+    def _handle_auth_msg(self, payload: bytes, scram_state: dict[str, Any], password: str) -> None:
+        auth_code = struct.unpack("!I", payload[:4])[0]
+        handlers = {
+            0: lambda _p, _s, _pw: None,
+            3: lambda _p, _s, pw: self._send_all(_pack_msg(b"p", pw.encode("utf-8") + b"\x00")),
+            10: self._handle_scram_init,
+            11: self._handle_scram_continue,
+            12: self._handle_scram_final,
+        }
+        handler = handlers.get(auth_code)
+        if handler is None:
+            raise PgOperationalError(f"Unsupported PostgreSQL auth code: {auth_code}")
+        handler(payload, scram_state, password)
+
     def _startup(self) -> None:
         p = self.params
         kv = [
@@ -378,68 +437,16 @@ class WireConnection:
         scram_state: dict[str, Any] = {}
         while True:
             msg_type, payload = self._read_msg()
+            if msg_type == b"Z":
+                self._tx_status = payload[:1] or b"I"
+                return
             if msg_type == b"R":
-                auth_code = struct.unpack("!I", payload[:4])[0]
-                if auth_code == 0:
-                    continue
-                if auth_code == 3:
-                    pw = p.password.encode("utf-8") + b"\x00"
-                    self._send_all(_pack_msg(b"p", pw))
-                elif auth_code == 10:
-                    mechs_raw = payload[4:].split(b"\x00")
-                    mechs = [m.decode("ascii", errors="ignore") for m in mechs_raw if m]
-                    if "SCRAM-SHA-256" not in mechs:
-                        raise PgOperationalError(f"Unsupported PostgreSQL SASL mechanisms: {mechs}")
-                    client_nonce = base64.b64encode(secrets.token_bytes(18)).decode("ascii")
-                    client_first_bare = f"n=,r={client_nonce}"
-                    client_first = f"n,,{client_first_bare}".encode()
-                    scram_state["nonce"] = client_nonce
-                    scram_state["client_first_bare"] = client_first_bare
-                    init_payload = (
-                        b"SCRAM-SHA-256\x00"
-                        + struct.pack("!I", len(client_first))
-                        + client_first
-                    )
-                    self._send_all(_pack_msg(b"p", init_payload))
-                elif auth_code == 11:
-                    server_first = payload[4:].decode("utf-8")
-                    attrs = dict(part.split("=", 1) for part in server_first.split(",") if "=" in part)
-                    full_nonce = attrs.get("r", "")
-                    if not full_nonce.startswith(scram_state.get("nonce", "\x00")):
-                        raise PgOperationalError("SCRAM-SHA-256 nonce mismatch")
-                    salt = base64.b64decode(attrs["s"])
-                    iters = int(attrs["i"])
-                    salted_pw = hashlib.pbkdf2_hmac("sha256", p.password.encode("utf-8"), salt, iters)
-                    client_key = hmac.new(salted_pw, b"Client Key", hashlib.sha256).digest()
-                    stored_key = hashlib.sha256(client_key).digest()
-                    client_final_no_proof = f"c=biws,r={full_nonce}"
-                    auth_msg = f"{scram_state['client_first_bare']},{server_first},{client_final_no_proof}".encode()
-                    client_sig = hmac.new(stored_key, auth_msg, hashlib.sha256).digest()
-                    proof = bytes(a ^ b for a, b in zip(client_key, client_sig))
-                    server_key = hmac.new(salted_pw, b"Server Key", hashlib.sha256).digest()
-                    scram_state["expected_server_sig"] = hmac.new(server_key, auth_msg, hashlib.sha256).digest()
-                    client_final = f"{client_final_no_proof},p={base64.b64encode(proof).decode('ascii')}".encode()
-                    self._send_all(_pack_msg(b"p", client_final))
-                elif auth_code == 12:
-                    server_final = payload[4:].decode("utf-8")
-                    attrs = dict(part.split("=", 1) for part in server_final.split(",") if "=" in part)
-                    sig_b64 = attrs.get("v", "")
-                    expected = scram_state.get("expected_server_sig")
-                    if expected is None or not hmac.compare_digest(base64.b64decode(sig_b64), expected):
-                        raise PgOperationalError("SCRAM-SHA-256 server signature verification failed")
-                else:
-                    raise PgOperationalError(f"Unsupported PostgreSQL auth code: {auth_code}")
-            elif msg_type == b"K":
-                if len(payload) >= 4:
-                    self.backend_pid = struct.unpack("!I", payload[:4])[0]
-            elif msg_type in (b"S", b"N"):
-                continue
+                self._handle_auth_msg(payload, scram_state, p.password)
+            elif msg_type == b"K" and len(payload) >= 4:
+                self.backend_pid = struct.unpack("!I", payload[:4])[0]
             elif msg_type == b"E":
                 sqlstate, msg, detail = _parse_error_fields(payload)
                 raise map_pg_error(msg, sqlstate=sqlstate, detail=detail)
-            elif msg_type == b"Z":
-                self._tx_status = payload[:1] or b"I"
-                return
 
     def execute_query(
         self,
@@ -454,36 +461,60 @@ class WireConnection:
                 return self._execute_simple(sql)
             return self._execute_extended(sql, params)
 
-    def _execute_simple(self, sql: str) -> tuple[list[str], list[tuple[Any, ...]], int]:
-        self._send_all(_pack_msg(b"Q", sql.encode("utf-8") + b"\x00"))
+    def _collect_query_result(
+        self,
+        *,
+        ignored: frozenset[bytes],
+        reset_rows_on_desc: bool,
+    ) -> tuple[list[str], list[tuple[Any, ...]], int]:
         col_specs: list[tuple[str, int]] = []
         rows: list[tuple[Any, ...]] = []
         rowcount = -1
         pending_err: sqlite3.Error | None = None
+
+        def _on_desc(payload: bytes) -> None:
+            nonlocal col_specs, rows
+            col_specs = _parse_row_description(payload)
+            if reset_rows_on_desc:
+                rows = []
+
+        def _on_data(payload: bytes) -> None:
+            rows.append(_parse_data_row(payload, col_specs))
+
+        def _on_cmd(payload: bytes) -> None:
+            nonlocal rowcount
+            tag = payload.rstrip(b"\x00").decode("utf-8", errors="replace")
+            rc = _parse_command_rowcount(tag)
+            if rc >= 0:
+                rowcount = rc
+
+        def _on_err(payload: bytes) -> None:
+            nonlocal pending_err
+            sqlstate, msg, detail = _parse_error_fields(payload)
+            if pending_err is None:
+                pending_err = map_pg_error(msg, sqlstate=sqlstate, detail=detail)
+
+        handlers = {b"T": _on_desc, b"D": _on_data, b"C": _on_cmd, b"E": _on_err}
         while True:
             msg_type, payload = self._read_msg()
-            if msg_type == b"T":
-                col_specs = _parse_row_description(payload)
-                rows = []
-            elif msg_type == b"D":
-                rows.append(_parse_data_row(payload, col_specs))
-            elif msg_type == b"C":
-                tag = payload.rstrip(b"\x00").decode("utf-8", errors="replace")
-                rc = _parse_command_rowcount(tag)
-                if rc >= 0:
-                    rowcount = rc
-            elif msg_type in (b"I", b"N", b"S"):
-                continue
-            elif msg_type == b"E":
-                sqlstate, msg, detail = _parse_error_fields(payload)
-                if pending_err is None:
-                    pending_err = map_pg_error(msg, sqlstate=sqlstate, detail=detail)
-            elif msg_type == b"Z":
+            if msg_type == b"Z":
                 self._tx_status = payload[:1] or b"I"
                 break
+            if msg_type in ignored:
+                continue
+            handler = handlers.get(msg_type)
+            if handler is not None:
+                handler(payload)
         if pending_err is not None:
             raise pending_err
         return [name for name, _ in col_specs], rows, rowcount
+
+    def _execute_simple(self, sql: str) -> tuple[list[str], list[tuple[Any, ...]], int]:
+        self._send_all(_pack_msg(b"Q", sql.encode("utf-8") + b"\x00"))
+        return self._collect_query_result(
+            ignored=frozenset({b"I", b"N", b"S"}),
+            reset_rows_on_desc=True,
+        )
 
     def _execute_extended(
         self,
@@ -515,34 +546,10 @@ class WireConnection:
             + _pack_msg(b"S", b"")
         )
         self._send_all(pipeline)
-
-        col_specs: list[tuple[str, int]] = []
-        rows: list[tuple[Any, ...]] = []
-        rowcount = -1
-        pending_err: sqlite3.Error | None = None
-        while True:
-            msg_type, payload = self._read_msg()
-            if msg_type in (b"1", b"2", b"n", b"s", b"I", b"N", b"S"):
-                continue
-            if msg_type == b"T":
-                col_specs = _parse_row_description(payload)
-            elif msg_type == b"D":
-                rows.append(_parse_data_row(payload, col_specs))
-            elif msg_type == b"C":
-                tag = payload.rstrip(b"\x00").decode("utf-8", errors="replace")
-                rc = _parse_command_rowcount(tag)
-                if rc >= 0:
-                    rowcount = rc
-            elif msg_type == b"E":
-                sqlstate, msg, detail = _parse_error_fields(payload)
-                if pending_err is None:
-                    pending_err = map_pg_error(msg, sqlstate=sqlstate, detail=detail)
-            elif msg_type == b"Z":
-                self._tx_status = payload[:1] or b"I"
-                break
-        if pending_err is not None:
-            raise pending_err
-        return [name for name, _ in col_specs], rows, rowcount
+        return self._collect_query_result(
+            ignored=frozenset({b"1", b"2", b"n", b"s", b"I", b"N", b"S"}),
+            reset_rows_on_desc=False,
+        )
 
     def close(self) -> None:
         with self._lock:

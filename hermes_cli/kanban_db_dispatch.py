@@ -1781,29 +1781,17 @@ def count_running_tasks_other_boards(board: Optional[str] = None) -> int:
         boards = _kb.list_boards(include_archived=False)
     except Exception:
         return 0
-    pg_mode = _kbc.kanban_postgres_enabled()
     current_slug = _kb._slug_or_default(board)
     total = 0
     for meta in boards:
         slug = meta.get("slug") or _kb.DEFAULT_BOARD
         try:
-            if pg_mode:
-                if slug == current_slug:
-                    continue
-                other = _kbc.connect_readonly(board=slug)
-            else:
-                path = _kb.kanban_db_path(board=slug).expanduser()
-                resolved = str(path.resolve())
-                if current_path is not None and resolved == current_path:
-                    continue
-                if not path.exists():
-                    continue
-                other = _kbc.connect(board=slug)
+            other = _kbc.open_other_board_for_count(slug, current_slug, current_path, _kb, _kbc)
+            if other is None: continue
             try:
                 total += count_running_tasks(other)
             finally:
-                with contextlib.suppress(Exception):
-                    other.close()
+                with contextlib.suppress(Exception): other.close()
         except Exception:
             continue
     return total

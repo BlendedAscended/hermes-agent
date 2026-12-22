@@ -26,6 +26,7 @@ from hermes_cli.kanban_pg import (
     is_postgres_connection,
     kanban_postgres_enabled,
     open_pg_kanban,
+    open_other_board_for_count,
     pg_dispatch_tick_lock,
     resolve_board_slug,
 )
@@ -749,7 +750,7 @@ def _refuse_dead_board_resurrection(path: Path, board: Optional[str]) -> None:
         raise ValueError(f"kanban board {slug!r} does not exist; create it with `hermes kanban boards create {slug}`")
 
 
-def connect(db_path: Optional[Path] = None, *, board: Optional[str] = None) -> sqlite3.Connection:
+def connect(db_path: Optional[Path] = None, *, board: Optional[str] = None) -> Any:
     """Open (and initialize if needed) the kanban DB. WAL is (re)enabled on
     every connection so a re-created file stays robust; the first connection
     per path auto-runs :func:`init_db`, later ones skip via

@@ -185,12 +185,13 @@ def _workspace_in_use_by_other(
         return "unknown"
     from hermes_cli import kanban_db_connect as _kbc
     if _kbc.is_postgres_connection(conn):
+        current_slug = getattr(conn, "board_slug", None)
         try:
             other_slugs = [
                 b["slug"] for b in _kb.list_boards(include_archived=False)
-                if b.get("slug") and b["slug"] != conn.board_slug
+                if b.get("slug") and b["slug"] != current_slug
             ]
-        except Exception as exc:
+        except (OSError, sqlite3.Error, RuntimeError, ValueError) as exc:
             _kb._log.warning("Cannot list kanban boards for task %s: %s", task_id, exc)
             return "unknown"
         for slug in other_slugs:
@@ -201,7 +202,7 @@ def _workspace_in_use_by_other(
                         return "shared"
                 finally:
                     other.close()
-            except Exception as exc:
+            except (OSError, sqlite3.Error, RuntimeError, ValueError) as exc:
                 _kb._log.warning("Cannot read board %s for task %s: %s", slug, task_id, exc)
                 return "unknown"
         return None

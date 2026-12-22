@@ -496,11 +496,8 @@ def board_exists(board: Optional[str] = None) -> bool:
     if slug == DEFAULT_BOARD:
         return True
     from hermes_cli import kanban_pg as _kpg
-    if _kpg.kanban_postgres_enabled():
-        return _kpg.pg_board_exists(slug)
+    if (pg_exists := _kpg.maybe_pg_board_exists(slug)) is not None: return pg_exists
     return _dir_holds_board(board_dir(slug))
-
-
 
 
 def _explicit_board_slug(board: Optional[str]) -> Optional[str]:
