@@ -226,8 +226,10 @@ def worker_claim_is_live(
     task_id = _resolve_task_id(task_id)
     if task_id is None:
         return False
+    from hermes_cli.kanban_db_connect import connect_readonly, kanban_postgres_enabled
+    pg_enabled = kanban_postgres_enabled()
     db_path = _kanban_db_path() if db_path is None else (db_path.strip() or None)
-    if not db_path or not Path(db_path).exists():
+    if not pg_enabled and (not db_path or not Path(db_path).exists()):
         logger.warning("kanban claim check: pinned board db %r not found — not retrying in place", db_path)
         return False
     run_id_env = str(run_id if run_id is not None else os.environ.get("HERMES_KANBAN_RUN_ID") or "").strip()
@@ -240,7 +242,7 @@ def worker_claim_is_live(
         return False
     now = _now()
     try:
-        conn = sqlite3.connect(f"{Path(db_path).absolute().as_uri()}?mode=ro", uri=True)
+        conn = connect_readonly(Path(db_path) if db_path else None)
         try:
             conn.row_factory = sqlite3.Row
             row = conn.execute(

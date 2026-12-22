@@ -236,6 +236,8 @@ class _KanbanDispatcher:
 
     def board_db_fingerprint(self, slug: str) -> tuple[str, int | None, int | None]:
         from hermes_cli import kanban_db as _kb
+        if _kbc().kanban_postgres_enabled():
+            return (f"pg:{slug}", None, None)
         with _kb.pin_first_board_resolution():
             path = self.kb.kanban_db_path(slug)
         try:

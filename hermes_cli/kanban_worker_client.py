@@ -151,9 +151,9 @@ def _register_worker(params, board_db) -> bool:
     Returns False when the run is already reclaimed/closed so the caller exits without
     contacting the owner or appending a trailer to the replacement run's log.
     """
-    path = Path(board_db).resolve(strict=True)
     from hermes_cli import kanban_db_connect as kbc
     from hermes_cli import kanban_db_dispatch as kbd
+    path = Path(board_db) if kbc.kanban_postgres_enabled() else Path(board_db).resolve(strict=True)
     with kbc.connect_closing(path) as conn:
         return kbd.adopt_worker_pid(
             conn, params['task_id'], params['run_id'], os.getpid(), claim_lock=params['claim_lock'],

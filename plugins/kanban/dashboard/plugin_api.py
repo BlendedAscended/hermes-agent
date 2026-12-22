@@ -1449,7 +1449,7 @@ def _project_names() -> Callable[[Optional[str], Optional[str]], tuple[Optional[
 def _board_counts(slug: str) -> dict[str, int]:
     """``{status: count}`` for a board; ``{}`` on a missing/empty DB."""
     try:
-        if not kanban_db.kanban_db_path(board=slug).exists():
+        if not kbc.board_storage_exists(board=slug):
             return {}
         with closing(kbc.connect(board=slug)) as conn:
             rows = conn.execute("SELECT status, COUNT(*) AS n FROM tasks GROUP BY status").fetchall()

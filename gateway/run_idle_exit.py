@@ -115,15 +115,23 @@ def _cron_busy(homes) -> str | None:
 
 def _kanban_busy() -> str | None:
     from hermes_cli import kanban_db
+    from hermes_cli import kanban_db_connect as kbc
     marks = ",".join("?" * len(_KANBAN_DUE_STATUSES))
     for meta in kanban_db.list_boards(include_archived=False):
-        path = kanban_db.kanban_db_path(board=meta.get("slug"))
+        slug = meta.get("slug")
+        if kbc.kanban_postgres_enabled():
+            with contextlib.closing(kbc.connect_readonly(board=slug)) as conn:
+                if conn.execute(f"SELECT 1 FROM tasks WHERE status IN ({marks}) LIMIT 1",
+                                _KANBAN_DUE_STATUSES).fetchone():
+                    return f"kanban work on board {slug}"
+            continue
+        path = kanban_db.kanban_db_path(board=slug)
         if not path.exists():
             continue
         with contextlib.closing(sqlite3.connect(read_only_db_uri(path), uri=True, timeout=2)) as conn:
             if conn.execute(f"SELECT 1 FROM tasks WHERE status IN ({marks}) LIMIT 1",
                             _KANBAN_DUE_STATUSES).fetchone():
-                return f"kanban work on board {meta.get('slug')}"
+                return f"kanban work on board {slug}"
     return None
 
 

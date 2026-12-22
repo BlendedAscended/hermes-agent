@@ -183,6 +183,28 @@ def _workspace_in_use_by_other(
     except sqlite3.Error as exc:
         _kb._log.warning("Cannot read live workspaces for task %s: %s", task_id, exc)
         return "unknown"
+    from hermes_cli import kanban_db_connect as _kbc
+    if _kbc.is_postgres_connection(conn):
+        try:
+            other_slugs = [
+                b["slug"] for b in _kb.list_boards(include_archived=False)
+                if b.get("slug") and b["slug"] != conn.board_slug
+            ]
+        except Exception as exc:
+            _kb._log.warning("Cannot list kanban boards for task %s: %s", task_id, exc)
+            return "unknown"
+        for slug in other_slugs:
+            try:
+                other = _kbc.connect_readonly(board=slug)
+                try:
+                    if _conn_uses_path(other, task_id, key, exclude_task_id=False):
+                        return "shared"
+                finally:
+                    other.close()
+            except Exception as exc:
+                _kb._log.warning("Cannot read board %s for task %s: %s", slug, task_id, exc)
+                return "unknown"
+        return None
     try:
         siblings = _sibling_board_db_files(conn)
     except OSError as exc:

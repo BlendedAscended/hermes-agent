@@ -39,6 +39,12 @@ def read_board_metadata(board: Optional[str] = None) -> dict:
     """``board.json`` merged over defaults, plus ``slug`` and ``db_path``. Never
     raises — a missing/malformed file yields the synthesized entry."""
     slug = _kb._slug_or_default(board)
+    from hermes_cli import kanban_pg as _kpg
+    if _kpg.kanban_postgres_enabled():
+        try:
+            return _kpg.pg_read_board_metadata(slug)
+        except Exception:
+            pass
     meta: dict[str, Any] = {
         "slug": slug,
         "name": _default_board_display_name(slug),
@@ -80,6 +86,13 @@ def write_board_metadata(
     unchanged, "" = clear (not validated here). Setting ``project_id`` without an owner drops it."""
     _kb._assert_not_delegated_child_mutation()
     slug = _kb._slug_or_default(board)
+    from hermes_cli import kanban_pg as _kpg
+    if _kpg.kanban_postgres_enabled():
+        return _kpg.pg_write_board_metadata(
+            slug, name=name, description=description, icon=icon, color=color,
+            archived=archived, default_workdir=default_workdir,
+            project_id=project_id, project_profile=project_profile,
+        )
     meta = read_board_metadata(slug)
     # db_path is derived on every read; never persist it into board.json.
     meta.pop("db_path", None)
@@ -142,6 +155,9 @@ def create_board(
 def list_boards(*, include_archived: bool = True) -> list[dict]:
     """Metadata for every board: ``default`` first (always present), then
     ``boards/<slug>/`` dirs holding a ``kanban.db`` or ``board.json``, sorted."""
+    from hermes_cli import kanban_pg as _kpg
+    if _kpg.kanban_postgres_enabled():
+        return _kpg.pg_list_boards(include_archived=include_archived)
     entries = [read_board_metadata(_kb.DEFAULT_BOARD)]
     seen = {_kb.DEFAULT_BOARD}
     root = _kb.boards_root()
@@ -170,6 +186,11 @@ def remove_board(slug: str, *, archive: bool = True) -> dict:
     normed = _kb._require_slug(slug)
     if normed == _kb.DEFAULT_BOARD:
         raise ValueError("the 'default' board cannot be removed")
+    from hermes_cli import kanban_pg as _kpg
+    if _kpg.kanban_postgres_enabled():
+        if _kb.get_current_board() == normed:
+            _kb.clear_current_board()
+        return _kpg.pg_remove_board(normed, archive=archive)
     d = _kb.board_dir(normed)
     if not d.exists():
         raise ValueError(f"board {normed!r} does not exist")

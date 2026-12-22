@@ -491,10 +491,13 @@ def board_dir(board: Optional[str] = None) -> Path:
 
 
 def board_exists(board: Optional[str] = None) -> bool:
-    """Board has a ``board.json`` on disk; ``default`` always exists."""
+    """Board has a ``board.json`` on disk (or live row in PG ``kanban_boards``); ``default`` always exists."""
     slug = _slug_or_default(board)
     if slug == DEFAULT_BOARD:
         return True
+    from hermes_cli import kanban_pg as _kpg
+    if _kpg.kanban_postgres_enabled():
+        return _kpg.pg_board_exists(slug)
     return _dir_holds_board(board_dir(slug))
 
 

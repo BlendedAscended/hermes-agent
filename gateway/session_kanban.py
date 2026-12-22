@@ -24,10 +24,13 @@ def build_kanban_policy(connection, params, config):
             or type(params['run_id']) is not int):
         raise AuthorityRefusal('invalid_params')
     try:
+        from hermes_cli.kanban_db_connect import connect_readonly, kanban_postgres_enabled
         board = kb._require_slug(params['board'])
-        path = Path(params['db']).resolve(strict=True) if 'db' in params else kb.kanban_db_path(board=board).resolve()
-        with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as conn:
-            conn.row_factory = sqlite3.Row
+        if 'db' in params:
+            path = Path(params['db']) if kanban_postgres_enabled() else Path(params['db']).resolve(strict=True)
+        else:
+            path = kb.kanban_db_path(board=board).resolve()
+        with closing(connect_readonly(path, board=board)) as conn:
             task = kb.get_task(conn, params['task_id'])
             run = conn.execute('SELECT * FROM task_runs WHERE id=?', (params['run_id'],)).fetchone()
             if (task is None or run is None or task.status != 'running' or run['status'] != 'running'
@@ -254,7 +257,8 @@ def _watch_submitter(db, run_id):
     from hermes_cli.kanban_db_dispatch import _worker_alive
 
     def watch():
-        with closing(sqlite3.connect(db.resolve().as_uri() + '?mode=ro', uri=True)) as conn:
+        from hermes_cli.kanban_db_connect import connect_readonly
+        with closing(connect_readonly(db)) as conn:
             while not _TURNS_DONE.wait(1.0):
                 try:
                     row = conn.execute('SELECT worker_pid, worker_started_at FROM task_runs WHERE id=?', (run_id,)).fetchone()
@@ -406,7 +410,8 @@ def _bound_claim_is_live(context):
                                 claim_lock=context['claim_lock'], verify_pid=False):
         return False
     try:
-        with closing(sqlite3.connect(Path(context['db']).resolve().as_uri() + '?mode=ro', uri=True)) as conn:
+        from hermes_cli.kanban_db_connect import connect_readonly
+        with closing(connect_readonly(Path(context['db']), board=context.get('board'))) as conn:
             return _bound_worker_matches(conn, context)
     except sqlite3.Error:
         return False
@@ -414,7 +419,8 @@ def _bound_claim_is_live(context):
 
 def worker_result(path, params):
     """Read only the dispatcher's exact attempt; never infer success from admission settlement."""
-    with closing(sqlite3.connect(Path(path).resolve().as_uri() + '?mode=ro', uri=True)) as conn:
+    from hermes_cli.kanban_db_connect import connect_readonly
+    with closing(connect_readonly(Path(path), board=params.get('board'))) as conn:
         row = conn.execute("SELECT payload FROM task_events WHERE run_id=? AND task_id=? AND kind='worker_result' ORDER BY id DESC LIMIT 1",
             (params['run_id'], params['task_id'])).fetchone()
         result = json.loads(row[0]) if row else {}

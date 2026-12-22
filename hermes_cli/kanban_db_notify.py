@@ -161,7 +161,7 @@ def _notify_profile_filter(
     if include_unowned:
         clauses.append("notifier_profile IS NULL OR notifier_profile = ''")
     if not clauses:
-        return "0", []
+        return "1 = 0", []
     return "(" + ") OR (".join(clauses) + ")", params
 
 
@@ -219,8 +219,9 @@ def count_notify_subs(
     chat/thread exactly. Raises :class:`sqlite3.Error` if the DB exists but is
     unreadable — callers pick their own fallback.
     """
-    path = db_path if db_path is not None else _kb.kanban_db_path(board=board)
-    if not path.exists():
+    from hermes_cli import kanban_db_connect as _kbc
+
+    if not _kbc.board_storage_exists(db_path=db_path, board=board):
         return 0
     owner_where, owner_params = _notify_profile_filter(
         notifier_profiles, include_unowned=include_unowned,
@@ -241,7 +242,7 @@ def count_notify_subs(
     query = "SELECT COUNT(*) FROM kanban_notify_subs"
     if clauses:
         query += " WHERE " + " AND ".join(clauses)
-    conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+    conn = _kbc.connect_readonly(db_path=db_path, board=board)
     try:
         try:
             row = conn.execute(query, params).fetchone()
@@ -283,10 +284,29 @@ def retarget_notify_subs(
         for start in range(0, len(ids), 500):
             chunk = ids[start:start + 500]
             where = f"LOWER(platform) = LOWER(?) AND chat_id IN ({','.join('?' * len(chunk))})"
-            moved += conn.execute(
-                f"UPDATE OR IGNORE kanban_notify_subs SET chat_id = ? WHERE {where}", (to_chat_id, platform, *chunk),
-            ).rowcount
-            conn.execute(f"DELETE FROM kanban_notify_subs WHERE {where}", (platform, *chunk))
+            candidates = conn.execute(
+                f"SELECT task_id, platform, chat_id, thread_id FROM kanban_notify_subs WHERE {where}",
+                (platform, *chunk),
+            ).fetchall()
+            for r in candidates:
+                t_id, plat, old_chat, th_id = r[0], r[1], r[2], r[3]
+                exists_target = conn.execute(
+                    "SELECT 1 FROM kanban_notify_subs "
+                    "WHERE task_id = ? AND platform = ? AND chat_id = ? AND thread_id = ?",
+                    (t_id, plat, to_chat_id, th_id),
+                ).fetchone()
+                if exists_target is not None:
+                    conn.execute(
+                        "DELETE FROM kanban_notify_subs "
+                        "WHERE task_id = ? AND platform = ? AND chat_id = ? AND thread_id = ?",
+                        (t_id, plat, old_chat, th_id),
+                    )
+                else:
+                    moved += conn.execute(
+                        "UPDATE kanban_notify_subs SET chat_id = ? "
+                        "WHERE task_id = ? AND platform = ? AND chat_id = ? AND thread_id = ?",
+                        (to_chat_id, t_id, plat, old_chat, th_id),
+                    ).rowcount
     return moved
 
 
@@ -433,10 +453,12 @@ def record_notify_ping(
 ) -> None:
     """Checkpoint a sent ping independently of the retryable wake cursor."""
     with _kb.write_txn(conn):
+        eid = int(event_id)
         conn.execute(
-            "UPDATE kanban_notify_subs SET last_ping_event_id = MAX(last_ping_event_id, ?) "
+            "UPDATE kanban_notify_subs SET last_ping_event_id = "
+            "CASE WHEN last_ping_event_id >= ? THEN last_ping_event_id ELSE ? END "
             + _SUB_KEY_WHERE,
-            (int(event_id), *_sub_key(task_id, platform, chat_id, thread_id)),
+            (eid, eid, *_sub_key(task_id, platform, chat_id, thread_id)),
         )
 
 

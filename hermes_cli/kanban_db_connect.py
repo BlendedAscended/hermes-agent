@@ -20,6 +20,15 @@ from dataclasses import dataclass
 from dataclasses import field
 from agent.deadline import poll_until
 from hermes_cli.kanban_db_schedule import backfill_scheduled_deadlines
+from hermes_cli.kanban_pg import (
+    board_storage_exists,
+    connect_readonly,
+    is_postgres_connection,
+    kanban_postgres_enabled,
+    open_pg_kanban,
+    pg_dispatch_tick_lock,
+    resolve_board_slug,
+)
 from hermes_cli.sqlite_util import add_column_if_missing as _add_column_if_missing
 from pathlib import Path
 from typing import Any
@@ -180,6 +189,10 @@ def _dispatch_tick_lock(db_path: Path):
     lock is the defense-in-depth that prevents two dispatchers from ever writing concurrently *regardless of
     how the second one got there*.
     """
+    if kanban_postgres_enabled():
+        with pg_dispatch_tick_lock(resolve_board_slug(db_path=db_path)) as acquired:
+            yield acquired
+        return
     lock_path = db_path.with_name(db_path.name + ".dispatch.lock")
     handle = None
     acquired = False
@@ -228,6 +241,8 @@ def _maybe_checkpoint_wal(conn: sqlite3.Connection, db_path: Path) -> None:
     """``PRAGMA wal_checkpoint(PASSIVE)`` at most once per interval per board,
     from the dispatcher tick under the dispatch lock. Never raises: pure
     hygiene, must not fail a tick."""
+    if is_postgres_connection(conn):
+        return
     try:
         key = str(db_path.resolve())
     except OSError:
@@ -743,6 +758,12 @@ def connect(db_path: Optional[Path] = None, *, board: Optional[str] = None) -> s
     ``<root>/kanban/current`` -> ``default``)."""
     path = db_path if db_path is not None else _kb.kanban_db_path(board=board)
     from agent.delegation_context import kanban_path_is_fenced
+    if kanban_postgres_enabled():
+        return open_pg_kanban(
+            db_path=db_path,
+            board=board,
+            readonly=bool(kanban_path_is_fenced(path)),
+        )
     if kanban_path_is_fenced(path):
         # Reads must not enter schema/backfill write transactions. Never create a
         # missing board or migrate on a descendant's behalf; the owner initializes it.
@@ -833,6 +854,10 @@ def init_db(db_path: Optional[Path] = None, *, board: Optional[str] = None) -> P
     migration pass — callers that know the on-disk schema may have drifted
     (tests writing legacy event kinds, external upgrades) use it to force it."""
     path = db_path if db_path is not None else _kb.kanban_db_path(board=board)
+    if kanban_postgres_enabled():
+        with contextlib.closing(connect(db_path=db_path, board=board)):
+            pass
+        return path
     _refuse_dead_board_resurrection(path, board)
     path.parent.mkdir(parents=True, exist_ok=True)
     # Clear the cache entry so connect() re-runs schema + migrations.
@@ -1302,6 +1327,7 @@ def write_txn(conn: sqlite3.Connection, *, allow_nested: bool = False):
     since those side effects would fire while the outer txn can still roll back.
     """
     _kb._assert_not_delegated_child_mutation(_main_db_file(conn))
+    is_pg = is_postgres_connection(conn)
     if getattr(conn, "in_transaction", False):
         if not allow_nested:
             raise RuntimeError(
@@ -1323,7 +1349,8 @@ def write_txn(conn: sqlite3.Connection, *, allow_nested: bool = False):
             conn.execute(f"RELEASE {savepoint}")
         return
 
-    _execute_boundary_with_retry(conn, "BEGIN IMMEDIATE")
+    begin_sql = "BEGIN" if is_pg else "BEGIN IMMEDIATE"
+    _execute_boundary_with_retry(conn, begin_sql)
     try:
         yield conn
     except Exception:
@@ -1342,7 +1369,8 @@ def write_txn(conn: sqlite3.Connection, *, allow_nested: bool = False):
                 conn.execute("ROLLBACK")
             raise
         # Post-commit torn-extend check — raise now rather than silently corrupt.
-        _check_file_length_invariant(conn)
+        if not is_pg:
+            _check_file_length_invariant(conn)
 
 
 # Late-bound origin namespace (see module docstring); imported LAST so this
